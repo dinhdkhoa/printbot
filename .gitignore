@@ -1,0 +1,21 @@
+# Compiled binaries
+/printbot
+/printbot-*
+*.exe
+dist/
+
+# Test and coverage artifacts
+*.out
+*.test
+coverage.*
+
+# OS and editor files
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local config / secrets
+secrets.env
+config.toml
+.env
