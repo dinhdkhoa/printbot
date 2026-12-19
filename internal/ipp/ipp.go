@@ -36,7 +36,67 @@ const (
 	tagCharset         uint8 = 0x47
 	tagNaturalLanguage uint8 = 0x48
 	tagMimeMediaType   uint8 = 0x49
+
+	defaultInitialBackoff = 2 * time.Second
+	defaultMaxBackoff     = 15 * time.Second
+	minAdaptiveBackoff    = 10 * time.Millisecond
 )
+
+// PrintResult summarizes non-fatal warnings and status from a submitted print job.
+type PrintResult struct {
+	TonerLow bool
+}
+
+// PrinterError describes a categorized printer or IPP failure with retryability metadata.
+type PrinterError struct {
+	Reason    string
+	Retryable bool
+	Err       error
+}
+
+// Error implements the error interface.
+func (e *PrinterError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %v", e.Reason, e.Err)
+	}
+	return e.Reason
+}
+
+// Unwrap returns the underlying error, if any.
+func (e *PrinterError) Unwrap() error {
+	return e.Err
+}
+
+// Option configures optional Client behavior such as retry budget and clock hooks.
+type Option func(*Client)
+
+// WithRetryTimeout sets the maximum duration PrintJob retries transient errors.
+func WithRetryTimeout(d time.Duration) Option {
+	return func(c *Client) {
+		if d < 0 {
+			d = 0
+		}
+		c.retryTimeout = d
+	}
+}
+
+// WithClock overrides the clock function used to track retry deadlines.
+func WithClock(now func() time.Time) Option {
+	return func(c *Client) {
+		if now != nil {
+			c.now = now
+		}
+	}
+}
+
+// WithSleep overrides the sleep function used between retry attempts.
+func WithSleep(sleep func(context.Context, time.Duration) error) Option {
+	return func(c *Client) {
+		if sleep != nil {
+			c.sleep = sleep
+		}
+	}
+}
 
 // PrinterAttributes describes the state and capabilities returned by Get-Printer-Attributes.
 type PrinterAttributes struct {
@@ -72,14 +132,19 @@ func (a PrinterAttributes) SupportsFormat(mimeType string) bool {
 
 // Client communicates directly with a network printer over IPP/HTTP.
 type Client struct {
-	printerURI string
-	httpURL    string
-	httpClient *http.Client
-	reqCounter atomic.Uint32
+	printerURI     string
+	httpURL        string
+	httpClient     *http.Client
+	reqCounter     atomic.Uint32
+	retryTimeout   time.Duration
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+	now            func() time.Time
+	sleep          func(context.Context, time.Duration) error
 }
 
 // NewClient constructs an IPP client for printerURL (ipp://, ipps://, http://, or https://).
-func NewClient(printerURL string, httpClient *http.Client) (*Client, error) {
+func NewClient(printerURL string, httpClient *http.Client, opts ...Option) (*Client, error) {
 	httpURL, printerURI, err := normalizePrinterURL(printerURL)
 	if err != nil {
 		return nil, err
@@ -87,11 +152,35 @@ func NewClient(printerURL string, httpClient *http.Client) (*Client, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &Client{
-		printerURI: printerURI,
-		httpURL:    httpURL,
-		httpClient: httpClient,
-	}, nil
+	c := &Client{
+		printerURI:     printerURI,
+		httpURL:        httpURL,
+		httpClient:     httpClient,
+		initialBackoff: defaultInitialBackoff,
+		maxBackoff:     defaultMaxBackoff,
+		now:            time.Now,
+		sleep:          sleepWithContext,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c, nil
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func normalizePrinterURL(raw string) (httpURL, printerURI string, err error) {
@@ -161,35 +250,78 @@ func (c *Client) GetPrinterAttributes(ctx context.Context) (PrinterAttributes, e
 	return attrs, nil
 }
 
-// PrintJob negotiates document format via Get-Printer-Attributes and submits pdfBytes via Print-Job.
-func (c *Client) PrintJob(ctx context.Context, jobName string, pdfBytes []byte) error {
+// PrintJob inspects printer readiness, negotiates format, and submits pdfBytes via Print-Job,
+// retrying transient errors with exponential backoff up to the configured retry timeout.
+func (c *Client) PrintJob(ctx context.Context, jobName string, pdfBytes []byte) (PrintResult, error) {
 	if len(pdfBytes) == 0 {
-		return errors.New("empty PDF payload")
+		return PrintResult{}, errors.New("empty PDF payload")
 	}
-	attrs, err := c.GetPrinterAttributes(ctx)
-	if err != nil {
-		return fmt.Errorf("query printer capabilities: %w", err)
-	}
-
-	var docFormat string
-	var payload []byte
-	switch {
-	case attrs.SupportsFormat("application/pdf"):
-		docFormat = "application/pdf"
-		payload = pdfBytes
-	case attrs.SupportsFormat("image/pwg-raster"):
-		pages, err := render.RasterizeMono600(ctx, pdfBytes)
-		if err != nil {
-			return fmt.Errorf("rasterize PDF for PWG raster: %w", err)
-		}
-		docFormat = "image/pwg-raster"
-		payload = EncodePWGRaster(pages)
-	default:
-		return fmt.Errorf("printer supports neither application/pdf nor image/pwg-raster (supported: %v)", attrs.DocumentFormatsSupported)
-	}
-
 	if strings.TrimSpace(jobName) == "" {
 		jobName = "printbot-job"
+	}
+
+	deadline := c.now().Add(c.retryTimeout)
+	backoff := c.initialRetryBackoff()
+	var cachedFmt string
+	var cachedPayload []byte
+
+	for {
+		res, err := c.attemptPrint(ctx, jobName, pdfBytes, &cachedFmt, &cachedPayload)
+		if err == nil {
+			return res, nil
+		}
+		if ctx.Err() != nil || !isRetryable(err) {
+			return PrintResult{}, err
+		}
+
+		remaining := deadline.Sub(c.now())
+		if remaining <= 0 {
+			return PrintResult{}, err
+		}
+
+		wait := backoff
+		if wait > remaining {
+			wait = remaining
+		}
+		if sleepErr := c.sleep(ctx, wait); sleepErr != nil {
+			return PrintResult{}, sleepErr
+		}
+
+		backoff *= 2
+		if backoff > c.maxBackoff {
+			backoff = c.maxBackoff
+		}
+	}
+}
+
+func (c *Client) initialRetryBackoff() time.Duration {
+	b := c.initialBackoff
+	if c.retryTimeout > 0 && c.retryTimeout < b*4 {
+		b = c.retryTimeout / 4
+		if b < minAdaptiveBackoff {
+			b = minAdaptiveBackoff
+		}
+		if b > c.retryTimeout {
+			b = c.retryTimeout
+		}
+	}
+	return b
+}
+
+func (c *Client) attemptPrint(ctx context.Context, jobName string, pdfBytes []byte, cachedFmt *string, cachedPayload *[]byte) (PrintResult, error) {
+	attrs, err := c.GetPrinterAttributes(ctx)
+	if err != nil {
+		return PrintResult{}, err
+	}
+
+	stateRes, err := inspectPrinterState(attrs)
+	if err != nil {
+		return PrintResult{}, err
+	}
+
+	docFormat, payload, err := selectAndPreparePayload(ctx, attrs, pdfBytes, cachedFmt, cachedPayload)
+	if err != nil {
+		return PrintResult{}, err
 	}
 
 	reqID := c.nextReqID()
@@ -205,8 +337,119 @@ func (c *Client) PrintJob(ctx context.Context, jobName string, pdfBytes []byte) 
 	frame.WriteByte(tagEndOfAttributes)
 	frame.Write(payload)
 
-	_, err = c.doIPP(ctx, frame.Bytes())
-	return err
+	if _, err := c.doIPP(ctx, frame.Bytes()); err != nil {
+		return PrintResult{}, err
+	}
+	return stateRes, nil
+}
+
+func selectAndPreparePayload(ctx context.Context, attrs PrinterAttributes, pdfBytes []byte, cachedFmt *string, cachedPayload *[]byte) (string, []byte, error) {
+	switch {
+	case attrs.SupportsFormat("application/pdf"):
+		return "application/pdf", pdfBytes, nil
+	case attrs.SupportsFormat("image/pwg-raster"):
+		if *cachedFmt == "image/pwg-raster" && len(*cachedPayload) > 0 {
+			return *cachedFmt, *cachedPayload, nil
+		}
+		pages, err := render.RasterizeMono600(ctx, pdfBytes)
+		if err != nil {
+			return "", nil, fmt.Errorf("rasterize PDF for PWG raster: %w", err)
+		}
+		encoded := EncodePWGRaster(pages)
+		*cachedFmt = "image/pwg-raster"
+		*cachedPayload = encoded
+		return *cachedFmt, *cachedPayload, nil
+	default:
+		return "", nil, fmt.Errorf("printer supports neither application/pdf nor image/pwg-raster (supported: %v)", attrs.DocumentFormatsSupported)
+	}
+}
+
+func isRetryable(err error) bool {
+	var pe *PrinterError
+	return errors.As(err, &pe) && pe.Retryable
+}
+
+func inspectPrinterState(attrs PrinterAttributes) (PrintResult, error) {
+	var res PrintResult
+	bestPriority := 0
+	fatalReason := ""
+	var stoppedReason string
+	var errorReason string
+
+	setFatal := func(priority int, msg string) {
+		if priority > bestPriority {
+			bestPriority = priority
+			fatalReason = msg
+		}
+	}
+
+	for _, raw := range attrs.StateReasons {
+		trimmed := strings.ToLower(strings.TrimSpace(raw))
+		base := normalizeStateReason(trimmed)
+		if base == "" || base == "none" || base == "other" {
+			continue
+		}
+		switch base {
+		case "toner-low", "marker-supply-low":
+			res.TonerLow = true
+		case "door-open", "cover-open", "interlock-open":
+			setFatal(10, "Printer door/cover is open")
+		case "media-empty", "media-needed":
+			setFatal(9, "Printer is out of paper")
+		case "media-jam":
+			setFatal(8, "Printer has a paper jam")
+		case "marker-supply-empty", "toner-empty":
+			setFatal(7, "Printer toner is empty")
+		case "input-tray-missing":
+			setFatal(6, "Printer paper tray is missing")
+		case "output-area-full":
+			setFatal(5, "Printer output tray is full")
+		case "offline":
+			setFatal(4, "Printer is offline")
+		case "shutdown":
+			setFatal(3, "Printer is shut down")
+		case "paused", "moving-to-paused":
+			setFatal(2, "Printer is paused")
+		case "stopped", "stopped-partly":
+			setFatal(1, "Printer is stopped")
+		default:
+			if strings.HasSuffix(trimmed, "-error") && errorReason == "" {
+				errorReason = base
+			} else if stoppedReason == "" && !strings.HasSuffix(trimmed, "-report") && !strings.HasSuffix(trimmed, "-warning") {
+				stoppedReason = base
+			}
+		}
+	}
+
+	// Specific fatal states (out of paper, door open, offline, etc.) take precedence over generic "stopped".
+	if bestPriority >= 2 {
+		return PrintResult{}, &PrinterError{Reason: fatalReason, Retryable: false}
+	}
+	if errorReason != "" {
+		return PrintResult{}, &PrinterError{Reason: fmt.Sprintf("Printer error (%s)", errorReason), Retryable: false}
+	}
+	if bestPriority > 0 {
+		if stoppedReason != "" {
+			return PrintResult{}, &PrinterError{Reason: fmt.Sprintf("Printer is stopped (%s)", stoppedReason), Retryable: false}
+		}
+		return PrintResult{}, &PrinterError{Reason: fatalReason, Retryable: false}
+	}
+	if attrs.State == 5 {
+		if stoppedReason != "" {
+			return PrintResult{}, &PrinterError{Reason: fmt.Sprintf("Printer is stopped (%s)", stoppedReason), Retryable: false}
+		}
+		return PrintResult{}, &PrinterError{Reason: "Printer is stopped", Retryable: false}
+	}
+	return res, nil
+}
+
+func normalizeStateReason(reason string) string {
+	for _, suffix := range []string{"-error", "-warning", "-report"} {
+		if strings.HasSuffix(reason, suffix) {
+			return strings.TrimSuffix(reason, suffix)
+		}
+	}
+	return reason
 }
 
 func (c *Client) nextReqID() uint32 {
@@ -222,16 +465,40 @@ func (c *Client) doIPP(ctx context.Context, body []byte) (ippResponse, error) {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return ippResponse{}, fmt.Errorf("IPP HTTP request to %s: %w", c.httpURL, err)
+		if ctx.Err() != nil {
+			return ippResponse{}, ctx.Err()
+		}
+		return ippResponse{}, &PrinterError{
+			Reason:    "Printer is unreachable",
+			Retryable: true,
+			Err:       fmt.Errorf("IPP HTTP request to %s: %w", c.httpURL, err),
+		}
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return ippResponse{}, fmt.Errorf("read IPP HTTP response: %w", err)
+		if ctx.Err() != nil {
+			return ippResponse{}, ctx.Err()
+		}
+		return ippResponse{}, &PrinterError{
+			Reason:    "Printer connection interrupted",
+			Retryable: true,
+			Err:       fmt.Errorf("read IPP HTTP response: %w", err),
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ippResponse{}, fmt.Errorf("IPP HTTP status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		if isTransientHTTPStatus(resp.StatusCode) {
+			return ippResponse{}, &PrinterError{
+				Reason:    fmt.Sprintf("Printer temporarily unavailable (HTTP %d)", resp.StatusCode),
+				Retryable: true,
+			}
+		}
+		return ippResponse{}, &PrinterError{
+			Reason:    fmt.Sprintf("Printer HTTP error %d", resp.StatusCode),
+			Retryable: false,
+			Err:       errors.New(strings.TrimSpace(string(raw))),
+		}
 	}
 
 	parsed, err := parseResponse(raw)
@@ -239,16 +506,43 @@ func (c *Client) doIPP(ctx context.Context, body []byte) (ippResponse, error) {
 		return ippResponse{}, err
 	}
 	if parsed.statusCode >= 0x0100 {
-		msg := ""
-		if msgs := parsed.strings("status-message"); len(msgs) > 0 {
-			msg = msgs[0]
-		}
-		if msg != "" {
-			return parsed, fmt.Errorf("IPP error status 0x%04x (%s)", parsed.statusCode, msg)
-		}
-		return parsed, fmt.Errorf("IPP error status 0x%04x", parsed.statusCode)
+		return parsed, classifyIPPStatusError(parsed)
 	}
 	return parsed, nil
+}
+
+func isTransientHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyIPPStatusError(parsed ippResponse) error {
+	msg := ""
+	if msgs := parsed.strings("status-message"); len(msgs) > 0 {
+		msg = msgs[0]
+	}
+	statusErr := fmt.Errorf("IPP error status 0x%04x", parsed.statusCode)
+	if msg != "" {
+		statusErr = fmt.Errorf("IPP error status 0x%04x (%s)", parsed.statusCode, msg)
+	}
+
+	switch parsed.statusCode {
+	case 0x0507: // server-error-busy
+		return &PrinterError{Reason: "Printer is busy", Retryable: true, Err: statusErr}
+	case 0x0502: // server-error-service-unavailable
+		return &PrinterError{Reason: "Printer service unavailable", Retryable: true, Err: statusErr}
+	case 0x0505: // server-error-temporary-error
+		return &PrinterError{Reason: "Printer temporary error", Retryable: true, Err: statusErr}
+	default:
+		return statusErr
+	}
 }
 
 func writeHeader(b *bytes.Buffer, opID uint16, reqID uint32) {

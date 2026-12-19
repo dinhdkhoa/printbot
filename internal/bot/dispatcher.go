@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dinhdkhoa/printbot/internal/ipp"
 	"github.com/dinhdkhoa/printbot/internal/job"
 	"github.com/dinhdkhoa/printbot/internal/layout"
 	"github.com/dinhdkhoa/printbot/internal/render"
@@ -17,11 +18,12 @@ const (
 	pollTimeoutSec   = 30
 	printCallbackPfx = "print:"
 	modeCallbackPfx  = "mode:"
+	retryCallbackPfx = "retry:"
 )
 
 // Printer submits PDF jobs to an IPP printer.
 type Printer interface {
-	PrintJob(ctx context.Context, jobName string, pdfBytes []byte) error
+	PrintJob(ctx context.Context, jobName string, pdfBytes []byte) (ipp.PrintResult, error)
 }
 
 // Dispatcher handles Telegram long polling and routes allowed-group /print flows.
@@ -170,10 +172,11 @@ func (d *Dispatcher) handleCallback(ctx context.Context, cq *CallbackQuery) erro
 	if cq.Message == nil || cq.Message.Chat.ID != d.groupID {
 		return nil
 	}
-
 	switch {
 	case strings.HasPrefix(cq.Data, printCallbackPfx):
 		return d.handlePrintCallback(ctx, cq, strings.TrimPrefix(cq.Data, printCallbackPfx))
+	case strings.HasPrefix(cq.Data, retryCallbackPfx):
+		return d.handlePrintCallback(ctx, cq, strings.TrimPrefix(cq.Data, retryCallbackPfx))
 	case strings.HasPrefix(cq.Data, modeCallbackPfx):
 		return d.handleModeCallback(ctx, cq, strings.TrimPrefix(cq.Data, modeCallbackPfx))
 	default:
@@ -201,9 +204,18 @@ func (d *Dispatcher) handlePrintCallback(ctx context.Context, cq *CallbackQuery,
 		return err
 	}
 
-	if err := d.printer.PrintJob(ctx, j.FileName, j.PDFBytes); err != nil {
+	res, err := d.printer.PrintJob(ctx, j.FileName, j.PDFBytes)
+	if err != nil {
 		_ = d.client.AnswerCallbackQuery(ctx, cq.ID, "Print failed", true)
-		_, _ = d.client.SendMessage(ctx, j.ChatID, j.PreviewMsgID, fmt.Sprintf("❌ Print failed: %v", err), nil)
+		retryMarkup := &InlineKeyboardMarkup{
+			InlineKeyboard: [][]InlineKeyboardButton{
+				{{
+					Text:         "🔄 Retry",
+					CallbackData: retryCallbackPfx + j.ID,
+				}},
+			},
+		}
+		_, _ = d.client.SendMessage(ctx, j.ChatID, j.PreviewMsgID, formatPrintError(err), retryMarkup)
 		return fmt.Errorf("print job %s: %w", j.ID, err)
 	}
 
@@ -211,7 +223,11 @@ func (d *Dispatcher) handlePrintCallback(ctx context.Context, cq *CallbackQuery,
 	if err := d.client.AnswerCallbackQuery(ctx, cq.ID, "Printed!", false); err != nil {
 		d.logger.Printf("answerCallbackQuery error: %v", err)
 	}
-	_, err = d.client.SendMessage(ctx, j.ChatID, j.PreviewMsgID, "✅ Printed", nil)
+	msg := "✅ Printed"
+	if res.TonerLow {
+		msg = "✅ Printed (⚠️ toner low)"
+	}
+	_, err = d.client.SendMessage(ctx, j.ChatID, j.PreviewMsgID, msg, nil)
 	return err
 }
 
@@ -317,6 +333,14 @@ func captionForMode(fileName string, mode job.Mode) string {
 		return fmt.Sprintf("📄 %s — ¼ Label", fileName)
 	}
 	return fmt.Sprintf("📄 %s — Full A4", fileName)
+}
+
+func formatPrintError(err error) string {
+	var pe *ipp.PrinterError
+	if errors.As(err, &pe) && pe.Reason != "" {
+		return "❌ " + pe.Reason
+	}
+	return fmt.Sprintf("❌ Print failed: %v", err)
 }
 
 func extractPrintPDF(msg *Message, botUsername string) (*Document, bool) {

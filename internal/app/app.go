@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/dinhdkhoa/printbot/internal/bot"
 	"github.com/dinhdkhoa/printbot/internal/config"
@@ -54,8 +55,20 @@ func Selftest(ctx context.Context, cfg config.Config, httpClient *http.Client) (
 	}, nil
 }
 
+// Options configures optional runtime dependencies for RunWithOptions.
+type Options struct {
+	Now    func() time.Time
+	Sleep  func(context.Context, time.Duration) error
+	Logger *log.Logger
+}
+
 // Run wires config, Telegram bot, job store, and IPP client and runs until ctx is canceled.
 func Run(ctx context.Context, cfg config.Config, httpClient *http.Client) error {
+	return RunWithOptions(ctx, cfg, httpClient, Options{})
+}
+
+// RunWithOptions wires config and dependencies with optional clock, sleep, and logger overrides.
+func RunWithOptions(ctx context.Context, cfg config.Config, httpClient *http.Client, opts Options) error {
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("config validation: %w", err)
 	}
@@ -65,12 +78,24 @@ func Run(ctx context.Context, cfg config.Config, httpClient *http.Client) error 
 		return fmt.Errorf("init telegram client: %w", err)
 	}
 
-	printer, err := ipp.NewClient(cfg.PrinterURL, httpClient)
+	ippOpts := []ipp.Option{ipp.WithRetryTimeout(cfg.PrintRetry)}
+	if opts.Now != nil {
+		ippOpts = append(ippOpts, ipp.WithClock(opts.Now))
+	}
+	if opts.Sleep != nil {
+		ippOpts = append(ippOpts, ipp.WithSleep(opts.Sleep))
+	}
+	printer, err := ipp.NewClient(cfg.PrinterURL, httpClient, ippOpts...)
 	if err != nil {
 		return fmt.Errorf("init IPP client: %w", err)
 	}
 
-	store := job.NewStore(cfg.PendingTTL, nil)
-	dispatcher := bot.NewDispatcher(tg, cfg.GroupID, store, printer, log.Default())
+	logger := opts.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+
+	store := job.NewStore(cfg.PendingTTL, opts.Now)
+	dispatcher := bot.NewDispatcher(tg, cfg.GroupID, store, printer, logger)
 	return dispatcher.Run(ctx)
 }
