@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dinhdkhoa/printbot/internal/ipp"
 	"github.com/dinhdkhoa/printbot/internal/render"
@@ -251,8 +254,12 @@ func TestGetPrinterAttributesAndPDFPrintJob(t *testing.T) {
 	}
 
 	pdf := minimalPDF()
-	if err := client.PrintJob(context.Background(), "doc.pdf", pdf); err != nil {
+	res, err := client.PrintJob(context.Background(), "doc.pdf", pdf)
+	if err != nil {
 		t.Fatalf("PrintJob: %v", err)
+	}
+	if res.TonerLow {
+		t.Errorf("expected TonerLow=false")
 	}
 	if captured.DocFmt != "application/pdf" {
 		t.Errorf("DocFmt = %q, want application/pdf", captured.DocFmt)
@@ -288,7 +295,7 @@ func TestPrintJobFallsBackToPWGRaster600DPI(t *testing.T) {
 	}
 
 	pdf := minimalPDF()
-	if err := client.PrintJob(context.Background(), "label.pdf", pdf); err != nil {
+	if _, err := client.PrintJob(context.Background(), "label.pdf", pdf); err != nil {
 		t.Fatalf("PrintJob: %v", err)
 	}
 	if captured.DocFmt != "image/pwg-raster" {
@@ -326,5 +333,367 @@ func TestIPPErrorStatusReturnsError(t *testing.T) {
 	_, err = client.GetPrinterAttributes(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "0x0500") {
 		t.Fatalf("expected IPP error containing 0x0500, got %v", err)
+	}
+}
+
+func TestPrintJobTonerLowWarning(t *testing.T) {
+	for _, reason := range []string{"toner-low", "toner-low-warning", "marker-supply-low-report"} {
+		t.Run(reason, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				req := parseIPPRequest(body)
+				w.Header().Set("Content-Type", "application/ipp")
+				switch req.OpID {
+				case 0x000B:
+					_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, map[string][]string{
+						"printer-name":              {"Brother HL-L2360DW"},
+						"printer-state-reasons":     {reason},
+						"document-format-supported": {"application/pdf"},
+					}, 3))
+				case 0x0002:
+					_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, nil, 0))
+				}
+			}))
+			defer srv.Close()
+
+			client, err := ipp.NewClient(srv.URL+"/ipp/print", srv.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.PrintJob(context.Background(), "doc.pdf", minimalPDF())
+			if err != nil {
+				t.Fatalf("PrintJob: %v", err)
+			}
+			if !res.TonerLow {
+				t.Fatalf("expected TonerLow=true for reason %q", reason)
+			}
+		})
+	}
+}
+
+func TestPrintJobFatalStatesFailImmediatelyWithoutRetry(t *testing.T) {
+	cases := []struct {
+		name     string
+		state    int32
+		reasons  []string
+		wantText string
+	}{
+		{
+			name:     "media-empty",
+			state:    5,
+			reasons:  []string{"stopped", "media-empty-error"},
+			wantText: "out of paper",
+		},
+		{
+			name:     "media-needed",
+			state:    4,
+			reasons:  []string{"media-needed"},
+			wantText: "out of paper",
+		},
+		{
+			name:     "cover-open",
+			state:    5,
+			reasons:  []string{"cover-open-error"},
+			wantText: "door/cover is open",
+		},
+		{
+			name:     "door-open",
+			state:    5,
+			reasons:  []string{"door-open"},
+			wantText: "door/cover is open",
+		},
+		{
+			name:     "interlock-open",
+			state:    5,
+			reasons:  []string{"interlock-open-error"},
+			wantText: "door/cover is open",
+		},
+		{
+			name:     "marker-supply-empty",
+			state:    5,
+			reasons:  []string{"marker-supply-empty-error"},
+			wantText: "toner is empty",
+		},
+		{
+			name:     "offline",
+			state:    5,
+			reasons:  []string{"offline"},
+			wantText: "offline",
+		},
+		{
+			name:     "shutdown",
+			state:    5,
+			reasons:  []string{"shutdown"},
+			wantText: "shut down",
+		},
+		{
+			name:     "stopped-only",
+			state:    5,
+			reasons:  []string{"none"},
+			wantText: "stopped",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var reqCount atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reqCount.Add(1)
+				body, _ := io.ReadAll(r.Body)
+				req := parseIPPRequest(body)
+				w.Header().Set("Content-Type", "application/ipp")
+				if req.OpID != 0x000B {
+					t.Fatalf("unexpected Print-Job when pre-print state is fatal")
+				}
+				_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, map[string][]string{
+					"printer-name":              {"Brother HL-L2360DW"},
+					"printer-state-reasons":     tc.reasons,
+					"document-format-supported": {"application/pdf"},
+				}, tc.state))
+			}))
+			defer srv.Close()
+
+			now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+			var sleeps int
+			client, err := ipp.NewClient(
+				srv.URL+"/ipp/print",
+				srv.Client(),
+				ipp.WithRetryTimeout(2*time.Minute),
+				ipp.WithClock(func() time.Time { return now }),
+				ipp.WithSleep(func(_ context.Context, d time.Duration) error {
+					sleeps++
+					now = now.Add(d)
+					return nil
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = client.PrintJob(context.Background(), "doc.pdf", minimalPDF())
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), tc.wantText) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantText)
+			}
+			if reqCount.Load() != 1 {
+				t.Fatalf("expected exactly 1 request (no retry on fatal state), got %d", reqCount.Load())
+			}
+			if sleeps != 0 {
+				t.Fatalf("expected 0 sleeps on fatal state, got %d", sleeps)
+			}
+		})
+	}
+}
+
+func TestPrintJobRetriesTransientFailuresAndRecovers(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		req := parseIPPRequest(body)
+		switch {
+		case n == 1:
+			// Simulate abrupt TCP disconnect (EOF / transport error)
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		case n == 2:
+			http.Error(w, "printer waking up", http.StatusServiceUnavailable)
+		case req.OpID == 0x000B:
+			w.Header().Set("Content-Type", "application/ipp")
+			_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, map[string][]string{
+				"printer-name":              {"Brother HL-L2360DW"},
+				"printer-state-reasons":     {"toner-low-warning"},
+				"document-format-supported": {"application/pdf"},
+			}, 3))
+		case n == 4 && req.OpID == 0x0002:
+			// Simulate IPP server-error-busy (0x0507) on first Print-Job submission
+			w.Header().Set("Content-Type", "application/ipp")
+			_, _ = w.Write(testIPPResponse(req.ReqID, 0x0507, map[string][]string{
+				"status-message": {"server-error-busy"},
+			}, 0))
+		case req.OpID == 0x0002:
+			w.Header().Set("Content-Type", "application/ipp")
+			_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, nil, 0))
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	var slept time.Duration
+	client, err := ipp.NewClient(
+		srv.URL+"/ipp/print",
+		srv.Client(),
+		ipp.WithRetryTimeout(2*time.Minute),
+		ipp.WithClock(func() time.Time { return now }),
+		ipp.WithSleep(func(_ context.Context, d time.Duration) error {
+			slept += d
+			now = now.Add(d)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := client.PrintJob(context.Background(), "doc.pdf", minimalPDF())
+	if err != nil {
+		t.Fatalf("expected recovery, got error: %v", err)
+	}
+	if !res.TonerLow {
+		t.Errorf("expected TonerLow=true after recovery")
+	}
+	if slept == 0 || slept >= 2*time.Minute {
+		t.Errorf("unexpected total backoff slept=%v", slept)
+	}
+}
+
+func TestPrintJobExhaustsRetryBudgetOnUnreachablePrinter(t *testing.T) {
+	// Start and immediately close a server so TCP dial fails with connection refused.
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	url := srv.URL + "/ipp/print"
+	srv.Close()
+
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	var slept time.Duration
+	var sleeps int
+	client, err := ipp.NewClient(
+		url,
+		nil,
+		ipp.WithRetryTimeout(2*time.Minute),
+		ipp.WithClock(func() time.Time { return now }),
+		ipp.WithSleep(func(_ context.Context, d time.Duration) error {
+			sleeps++
+			slept += d
+			now = now.Add(d)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = client.PrintJob(context.Background(), "doc.pdf", minimalPDF())
+	if err == nil {
+		t.Fatal("expected error after exhausting retry budget")
+	}
+	var pe *ipp.PrinterError
+	if !errors.As(err, &pe) || !pe.Retryable {
+		t.Fatalf("expected retryable PrinterError, got %T (%v)", err, err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "unreachable") {
+		t.Fatalf("expected unreachable in error, got %v", err)
+	}
+	if slept != 2*time.Minute {
+		t.Fatalf("expected total sleep == 2m, got %v (sleeps=%d)", slept, sleeps)
+	}
+	if sleeps < 5 {
+		t.Fatalf("expected multiple backoff sleeps across 2m, got %d", sleeps)
+	}
+}
+
+func TestPrintJobZeroRetryBudgetFailsOnFirstTransientError(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	client, err := ipp.NewClient(srv.URL+"/ipp/print", srv.Client(), ipp.WithRetryTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.PrintJob(context.Background(), "doc.pdf", minimalPDF())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected 1 attempt with zero retry budget, got %d", attempts.Load())
+	}
+}
+
+func TestPrintJobCancelsDuringBackoffSleep(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "waking up", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	client, err := ipp.NewClient(
+		srv.URL+"/ipp/print",
+		srv.Client(),
+		ipp.WithRetryTimeout(2*time.Minute),
+		ipp.WithSleep(func(sleepCtx context.Context, _ time.Duration) error {
+			cancel()
+			<-sleepCtx.Done()
+			return sleepCtx.Err()
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = client.PrintJob(ctx, "doc.pdf", minimalPDF())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestPrintJobPWGRasterRetriesBusyPrintJob(t *testing.T) {
+	var printCalls atomic.Int32
+	var captured parsedIPPReq
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		req := parseIPPRequest(body)
+		w.Header().Set("Content-Type", "application/ipp")
+		switch req.OpID {
+		case 0x000B:
+			_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, map[string][]string{
+				"printer-name":              {"Brother HL-L2360DW"},
+				"printer-state-reasons":     {"none"},
+				"document-format-supported": {"image/pwg-raster"},
+			}, 3))
+		case 0x0002:
+			if printCalls.Add(1) == 1 {
+				_, _ = w.Write(testIPPResponse(req.ReqID, 0x0507, nil, 0))
+				return
+			}
+			captured = req
+			_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, nil, 0))
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	client, err := ipp.NewClient(
+		srv.URL+"/ipp/print",
+		srv.Client(),
+		ipp.WithRetryTimeout(2*time.Minute),
+		ipp.WithClock(func() time.Time { return now }),
+		ipp.WithSleep(func(_ context.Context, d time.Duration) error {
+			now = now.Add(d)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := client.PrintJob(context.Background(), "label.pdf", minimalPDF()); err != nil {
+		t.Fatalf("PrintJob: %v", err)
+	}
+	if printCalls.Load() != 2 {
+		t.Fatalf("expected 2 Print-Job calls, got %d", printCalls.Load())
+	}
+	if captured.DocFmt != "image/pwg-raster" {
+		t.Fatalf("DocFmt = %q, want image/pwg-raster", captured.DocFmt)
 	}
 }
