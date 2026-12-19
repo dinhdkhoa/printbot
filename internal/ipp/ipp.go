@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	opPrintJob              uint16 = 0x0002
-	opGetPrinterAttributes  uint16 = 0x000B
+	opPrintJob             uint16 = 0x0002
+	opGetPrinterAttributes uint16 = 0x000B
 
 	tagOperationAttributes uint8 = 0x01
 	tagJobAttributes       uint8 = 0x02

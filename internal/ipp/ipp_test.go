@@ -117,16 +117,16 @@ func testIPPResponse(reqID uint32, statusCode uint16, attrs map[string][]string,
 }
 
 type parsedIPPReq struct {
-	OpID       uint16
-	ReqID      uint32
-	DocFmt     string
-	Copies     int32
-	CopiesTag  byte
-	CopiesGrp  byte
-	Sides      string
-	SidesTag   byte
-	SidesGrp   byte
-	Payload    []byte
+	OpID      uint16
+	ReqID     uint32
+	DocFmt    string
+	Copies    int32
+	CopiesTag byte
+	CopiesGrp byte
+	Sides     string
+	SidesTag  byte
+	SidesGrp  byte
+	Payload   []byte
 }
 
 func parseIPPRequest(data []byte) parsedIPPReq {

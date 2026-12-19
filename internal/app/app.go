@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/dinhdkhoa/printbot/internal/bot"
@@ -129,6 +130,14 @@ func RunWithOptions(ctx context.Context, cfg config.Config, httpClient *http.Cli
 	if logger == nil {
 		logger = log.Default()
 	}
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, 3*time.Second)
+	if attrs, err := printer.GetPrinterAttributes(probeCtx); err != nil {
+		logger.Printf("startup printer probe (%s): %v", cfg.PrinterURL, err)
+	} else {
+		logger.Printf("startup printer probe: %q state=%s formats=%s", attrs.Name, attrs.StateString(), strings.Join(attrs.DocumentFormatsSupported, ","))
+	}
+	probeCancel()
 
 	store := job.NewStore(cfg.PendingTTL, opts.Now)
 	dispatcher := bot.NewDispatcher(tg, cfg.GroupID, store, printer, logger)

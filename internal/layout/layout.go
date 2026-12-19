@@ -116,47 +116,33 @@ func DetectContentBBox(img image.Image) (image.Rectangle, bool) {
 		}
 	}
 
+	scan4Byte := func(pix []byte, stride int, rect image.Rectangle, at func(x, y int) color.Color) {
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			row := pix[(y-rect.Min.Y)*stride:]
+			for x := b.Min.X; x < b.Max.X; x++ {
+				off := (x - rect.Min.X) * 4
+				a := row[off+3]
+				if a == 0 {
+					continue
+				}
+				if a == 255 {
+					if row[off] < inkThreshold8 || row[off+1] < inkThreshold8 || row[off+2] < inkThreshold8 {
+						update(x, y)
+					}
+					continue
+				}
+				if isInkPixel(at(x, y)) {
+					update(x, y)
+				}
+			}
+		}
+	}
+
 	switch src := img.(type) {
 	case *image.NRGBA:
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			row := src.Pix[(y-src.Rect.Min.Y)*src.Stride:]
-			for x := b.Min.X; x < b.Max.X; x++ {
-				off := (x - src.Rect.Min.X) * 4
-				a := row[off+3]
-				if a == 0 {
-					continue
-				}
-				if a == 255 {
-					if row[off] < inkThreshold8 || row[off+1] < inkThreshold8 || row[off+2] < inkThreshold8 {
-						update(x, y)
-					}
-					continue
-				}
-				if isInkPixel(src.NRGBAAt(x, y)) {
-					update(x, y)
-				}
-			}
-		}
+		scan4Byte(src.Pix, src.Stride, src.Rect, func(x, y int) color.Color { return src.NRGBAAt(x, y) })
 	case *image.RGBA:
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			row := src.Pix[(y-src.Rect.Min.Y)*src.Stride:]
-			for x := b.Min.X; x < b.Max.X; x++ {
-				off := (x - src.Rect.Min.X) * 4
-				a := row[off+3]
-				if a == 0 {
-					continue
-				}
-				if a == 255 {
-					if row[off] < inkThreshold8 || row[off+1] < inkThreshold8 || row[off+2] < inkThreshold8 {
-						update(x, y)
-					}
-					continue
-				}
-				if isInkPixel(src.RGBAAt(x, y)) {
-					update(x, y)
-				}
-			}
-		}
+		scan4Byte(src.Pix, src.Stride, src.Rect, func(x, y int) color.Color { return src.RGBAAt(x, y) })
 	case *image.Gray:
 		for y := b.Min.Y; y < b.Max.Y; y++ {
 			row := src.Pix[(y-src.Rect.Min.Y)*src.Stride:]

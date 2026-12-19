@@ -178,14 +178,14 @@ type answeredCB struct {
 }
 
 type mockTelegram struct {
-	mu           sync.Mutex
-	token        string
-	botUsername  string
-	files        map[string][]byte
-	chatMembers  map[int64]string
-	updates      []json.RawMessage
-	getFileCalls int
-	downloads    int
+	mu            sync.Mutex
+	token         string
+	botUsername   string
+	files         map[string][]byte
+	chatMembers   map[int64]string
+	updates       []json.RawMessage
+	getFileCalls  int
+	downloads     int
 	photos        []sentPhoto
 	edited        []editedMedia
 	editedMarkups []editedMarkup
@@ -2386,6 +2386,32 @@ func TestEndToEnd_LowResPhotoWarning_AndModeTogglePreservesWarning(t *testing.T)
 	tg.mu.Unlock()
 	if !strings.Contains(p2.Caption, warnSnippet) {
 		t.Fatalf("expected warning for zero-dim PhotoSize falling back to decoded dims, got %q", p2.Caption)
+	}
+
+	// 3. Standard Telegram-compressed 1280x960 photo must also trigger the barcode warning.
+	tg.files["photo-tg-std"] = buildTestImageJPEG(t, 1280, 960, image.Rect(80, 80, 1200, 880))
+	tg.pushUpdate(map[string]any{
+		"update_id": 4,
+		"message": map[string]any{
+			"message_id": 21,
+			"from":       map[string]any{"id": 222},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"caption":    "/print",
+			"photo": []map[string]any{
+				{"file_id": "photo-tg-std", "width": 1280, "height": 960},
+			},
+		},
+	})
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 3
+	}, "1280x960 compressed photo preview")
+	tg.mu.Lock()
+	p3 := tg.photos[2]
+	tg.mu.Unlock()
+	if !strings.Contains(p3.Caption, warnSnippet) {
+		t.Fatalf("expected warning for standard 1280x960 compressed Telegram photo, got %q", p3.Caption)
 	}
 }
 

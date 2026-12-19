@@ -56,10 +56,21 @@ require_proxmox_host() {
 	done
 }
 
+host_dpkg_arch() {
+	local arch
+	arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+	case "$arch" in
+	x86_64 | amd64) printf 'amd64\n' ;;
+	aarch64 | arm64) printf 'arm64\n' ;;
+	*) printf '%s\n' "$arch" ;;
+	esac
+}
+
 select_latest_debian_template() {
+	local arch="${1:-$(host_dpkg_arch)}"
 	local selected
-	selected="$(awk '$2 ~ /^debian-[0-9]+-standard_.*_amd64\.tar\.(zst|gz|xz)$/ { print $2 }' | sort -V | tail -n1)"
-	[[ -n "$selected" ]] || die "no Debian amd64 standard LXC template found in pveam"
+	selected="$(awk -v arch="$arch" '$2 ~ ("^debian-[0-9]+-standard_.*_" arch "\\.tar\\.(zst|gz|xz)$") { print $2 }' | sort -V | tail -n1)"
+	[[ -n "$selected" ]] || die "no Debian ${arch} standard LXC template found in pveam"
 	printf '%s\n' "$selected"
 }
 
@@ -270,23 +281,15 @@ check_ipp_printer() {
 	# shellcheck disable=SC2064
 	trap "rm -f -- '$tmp_resp'" RETURN
 
+	local -a curl_cmd=(curl -fsS --max-time 10 -X POST -H "Content-Type: application/ipp" --data-binary @- "$http_url")
 	if [[ -n "$ctid" ]]; then
-		build_ipp_get_attributes_frame "$printer_uri" |
-			pct exec "$ctid" -- curl -fsS --max-time 10 -X POST \
-				-H "Content-Type: application/ipp" \
-				--data-binary @- "$http_url" >"$tmp_resp" 2>/dev/null || {
-			printf 'Printer at %s (%s) did not respond to IPP Get-Printer-Attributes\n' "$printer_uri" "$http_url" >&2
-			return 1
-		}
-	else
-		build_ipp_get_attributes_frame "$printer_uri" |
-			curl -fsS --max-time 10 -X POST \
-				-H "Content-Type: application/ipp" \
-				--data-binary @- "$http_url" >"$tmp_resp" 2>/dev/null || {
-			printf 'Printer at %s (%s) did not respond to IPP Get-Printer-Attributes\n' "$printer_uri" "$http_url" >&2
-			return 1
-		}
+		curl_cmd=(pct exec "$ctid" -- "${curl_cmd[@]}")
 	fi
+
+	build_ipp_get_attributes_frame "$printer_uri" | "${curl_cmd[@]}" >"$tmp_resp" 2>/dev/null || {
+		printf 'Printer at %s (%s) did not respond to IPP Get-Printer-Attributes\n' "$printer_uri" "$http_url" >&2
+		return 1
+	}
 
 	verify_ipp_response "$tmp_resp" || return 1
 	printf '%s\n' "$printer_uri"
@@ -405,7 +408,7 @@ provision_container() {
 	pveam update >/dev/null
 
 	local template_name
-	template_name="$(pveam available --section system | select_latest_debian_template)"
+	template_name="$(pveam available --section system | select_latest_debian_template "$(host_dpkg_arch)")"
 	log "Selected template: ${template_name}"
 
 	if ! pveam list "$template_storage" | grep -qF "$template_name"; then
@@ -518,12 +521,11 @@ prompt_bot_token() {
 }
 
 prompt_printer_url() {
-	local ctid="$1"
 	local input="$DEFAULT_PRINTER"
 	local verified err_msg
 	while true; do
 		input="$(wt_input "Enter the printer IP address or IPP URL:\n\n(Examples: 192.168.2.165 or ipp://192.168.2.165/ipp/print)" "$input")" || die "setup cancelled by user"
-		if verified="$(check_ipp_printer "$input" "$ctid" 2>&1)"; then
+		if verified="$(check_ipp_printer "$input" 2>&1)"; then
 			printf '%s\n' "$verified"
 			return 0
 		else
@@ -651,15 +653,15 @@ run_install_flow() {
 	if [[ "$ip_mode" == "static" ]]; then
 		net_desc="${static_ip} (gw ${gateway})"
 	fi
-	wt_yesno "Ready to create LXC container:\n\nCTID: ${ctid}\nHostname: ${hostname}\nStorage: ${rootfs_storage}\nTemplate Storage: ${template_storage}\nBridge: ${bridge}\nNetwork: ${net_desc}\nResources: ${cores} core, ${ram_mb} MB RAM, ${disk_gb} GB disk\n\nProceed?" || die "setup cancelled by user"
-
-	provision_container "$ctid" "$hostname" "$rootfs_storage" "$template_storage" "$bridge" "$ip_mode" "$static_ip" "$gateway" "$dns_server" "$cores" "$ram_mb" "$disk_gb"
+	wt_yesno "Ready to create LXC container:\n\nCTID: ${ctid}\nHostname: ${hostname}\nStorage: ${rootfs_storage}\nTemplate Storage: ${template_storage}\nBridge: ${bridge}\nNetwork: ${net_desc}\nResources: ${cores} core, ${ram_mb} MB RAM, ${disk_gb} GB disk\n\nNext: validate Telegram token, printer IPP connection, and Group ID before creating the container.\n\nProceed?" || die "setup cancelled by user"
 
 	local token_pair bot_token bot_username printer_url group_id
 	token_pair="$(prompt_bot_token)"
 	IFS=$'\t' read -r bot_token bot_username <<<"$token_pair"
-	printer_url="$(prompt_printer_url "$ctid")"
+	printer_url="$(prompt_printer_url)"
 	group_id="$(prompt_group_id "$bot_token" "$bot_username")"
+
+	provision_container "$ctid" "$hostname" "$rootfs_storage" "$template_storage" "$bridge" "$ip_mode" "$static_ip" "$gateway" "$dns_server" "$cores" "$ram_mb" "$disk_gb"
 
 	finalize_container_config "$ctid" "$printer_url" "$group_id" "$bot_token" "$bot_username"
 }

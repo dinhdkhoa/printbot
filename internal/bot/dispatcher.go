@@ -28,8 +28,8 @@ const (
 	retryCallbackPfx   = "retry:"
 	updateCallbackPfx  = "update:"
 	lowResPhotoWarning = "⚠️ Sent as photo — barcode may blur. Resend as File for best quality."
-	minBarcodeLongPx   = 1200
-	minBarcodeShortPx  = 800
+	minBarcodeLongPx   = 1600
+	minBarcodeShortPx  = 1000
 )
 
 const helpGuideText = `🖨 printbot — Help
@@ -878,26 +878,9 @@ func (d *Dispatcher) handleCopiesCallback(ctx context.Context, cq *CallbackQuery
 	if err != nil || copies < 1 || copies > 3 {
 		return nil
 	}
-
-	j, active, err := d.getActiveJobForCallback(ctx, cq, jobID)
-	if !active || err != nil {
-		return err
-	}
-	if j.Mode != job.ModeA4 {
-		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Switch to Full A4 to change copies.", false)
-	}
-	if j.Copies == copies {
-		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Already selected.", false)
-	}
-
-	updated, err := d.jobs.SetOptions(j.ID, copies, j.Duplex)
-	if err != nil {
-		return d.handleOptionsError(ctx, cq, err)
-	}
-	if _, err := d.client.EditMessageReplyMarkup(ctx, updated.ChatID, previewMessageID(updated, cq), buildJobMarkup(updated)); err != nil {
-		return fmt.Errorf("edit reply markup: %w", err)
-	}
-	return d.client.AnswerCallbackQuery(ctx, cq.ID, fmt.Sprintf("Copies: %d", copies), false)
+	return d.handleA4OptionCallback(ctx, cq, jobID, "Switch to Full A4 to change copies.", func(j *job.Job) (int, bool, string, bool) {
+		return copies, j.Duplex, fmt.Sprintf("Copies: %d", copies), j.Copies == copies
+	})
 }
 
 func (d *Dispatcher) handleDuplexCallback(ctx context.Context, cq *CallbackQuery, payload string) error {
@@ -914,30 +897,36 @@ func (d *Dispatcher) handleDuplexCallback(ctx context.Context, cq *CallbackQuery
 	default:
 		return nil
 	}
+	label := "Double-sided: Off"
+	if duplex {
+		label = "Double-sided: On"
+	}
+	return d.handleA4OptionCallback(ctx, cq, jobID, "Switch to Full A4 to change double-sided.", func(j *job.Job) (int, bool, string, bool) {
+		return j.Copies, duplex, label, j.Duplex == duplex
+	})
+}
 
+func (d *Dispatcher) handleA4OptionCallback(ctx context.Context, cq *CallbackQuery, jobID, wrongModeMsg string, next func(*job.Job) (copies int, duplex bool, answer string, unchanged bool)) error {
 	j, active, err := d.getActiveJobForCallback(ctx, cq, jobID)
 	if !active || err != nil {
 		return err
 	}
 	if j.Mode != job.ModeA4 {
-		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Switch to Full A4 to change double-sided.", false)
+		return d.client.AnswerCallbackQuery(ctx, cq.ID, wrongModeMsg, false)
 	}
-	if j.Duplex == duplex {
+	copies, duplex, answer, unchanged := next(j)
+	if unchanged {
 		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Already selected.", false)
 	}
 
-	updated, err := d.jobs.SetOptions(j.ID, j.Copies, duplex)
+	updated, err := d.jobs.SetOptions(j.ID, copies, duplex)
 	if err != nil {
 		return d.handleOptionsError(ctx, cq, err)
 	}
 	if _, err := d.client.EditMessageReplyMarkup(ctx, updated.ChatID, previewMessageID(updated, cq), buildJobMarkup(updated)); err != nil {
 		return fmt.Errorf("edit reply markup: %w", err)
 	}
-	label := "Double-sided: Off"
-	if duplex {
-		label = "Double-sided: On"
-	}
-	return d.client.AnswerCallbackQuery(ctx, cq.ID, label, false)
+	return d.client.AnswerCallbackQuery(ctx, cq.ID, answer, false)
 }
 
 func (d *Dispatcher) handleOptionsError(ctx context.Context, cq *CallbackQuery, err error) error {

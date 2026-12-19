@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	defaultImageDPI = 72.0
-	minReasonableDPI = 36.0
-	maxReasonableDPI = 2400.0
+	defaultImageDPI      = 72.0
+	minReasonableDPI     = 36.0
+	maxReasonableDPI     = 2400.0
 	embeddedAreaRatioMax = 0.40
 )
 
@@ -37,7 +37,8 @@ type NormalizedImage struct {
 	DPIY   float64
 }
 
-// DecodeImage decodes a JPEG, PNG, or WebP image and extracts optional physical DPI metadata.
+// DecodeImage decodes a JPEG, PNG, or WebP image, applies JPEG EXIF orientation,
+// and extracts optional physical DPI metadata.
 func DecodeImage(imgBytes []byte) (*NormalizedImage, error) {
 	if len(imgBytes) == 0 {
 		return nil, errors.New("empty image input")
@@ -46,11 +47,20 @@ func DecodeImage(imgBytes []byte) (*NormalizedImage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode image: %w", err)
 	}
+	var dpiX, dpiY float64
+	if format == "jpeg" {
+		meta := extractJPEGMetadata(imgBytes)
+		if meta.orientation > 1 {
+			img = applyEXIFOrientation(img, meta.orientation)
+		}
+		dpiX, dpiY = meta.dpiX, meta.dpiY
+	} else {
+		dpiX, dpiY = extractImageDPI(imgBytes, format)
+	}
 	b := img.Bounds()
 	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return nil, errors.New("invalid empty image dimensions")
 	}
-	dpiX, dpiY := extractImageDPI(imgBytes, format)
 	return &NormalizedImage{
 		Image:  img,
 		Format: format,
@@ -236,16 +246,53 @@ func cropImage(img image.Image, box image.Rectangle) image.Image {
 	return dst
 }
 
-func rotateImage90CW(img image.Image) image.Image {
+func transformImage(img image.Image, outW, outH int, mapSrc func(dx, dy, w, h int) (int, int)) image.Image {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	dst := image.NewRGBA(image.Rect(0, 0, h, w))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			dst.Set(h-1-y, x, img.At(b.Min.X+x, b.Min.Y+y))
+	dst := image.NewRGBA(image.Rect(0, 0, outW, outH))
+	for dy := 0; dy < outH; dy++ {
+		for dx := 0; dx < outW; dx++ {
+			sx, sy := mapSrc(dx, dy, w, h)
+			dst.Set(dx, dy, img.At(b.Min.X+sx, b.Min.Y+sy))
 		}
 	}
 	return dst
+}
+
+func rotateImage90CW(img image.Image) image.Image {
+	b := img.Bounds()
+	return transformImage(img, b.Dy(), b.Dx(), func(dx, dy, _, h int) (int, int) {
+		return dy, h - 1 - dx
+	})
+}
+
+func applyEXIFOrientation(img image.Image, orientation int) image.Image {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	switch orientation {
+	case 2: // flip horizontal
+		return transformImage(img, w, h, func(dx, dy, w, _ int) (int, int) { return w - 1 - dx, dy })
+	case 3: // rotate 180
+		return transformImage(img, w, h, func(dx, dy, w, h int) (int, int) { return w - 1 - dx, h - 1 - dy })
+	case 4: // flip vertical
+		return transformImage(img, w, h, func(dx, dy, _, h int) (int, int) { return dx, h - 1 - dy })
+	case 5: // transpose
+		return transformImage(img, h, w, func(dx, dy, _, _ int) (int, int) { return dy, dx })
+	case 6: // rotate 90 CW
+		return rotateImage90CW(img)
+	case 7: // transverse
+		return transformImage(img, h, w, func(dx, dy, w, h int) (int, int) { return w - 1 - dy, h - 1 - dx })
+	case 8: // rotate 270 CW (90 CCW)
+		return transformImage(img, h, w, func(dx, dy, w, _ int) (int, int) { return w - 1 - dy, dx })
+	default:
+		return img
+	}
+}
+
+type jpegMetadata struct {
+	dpiX        float64
+	dpiY        float64
+	orientation int
 }
 
 func extractImageDPI(raw []byte, format string) (float64, float64) {
@@ -253,7 +300,8 @@ func extractImageDPI(raw []byte, format string) (float64, float64) {
 	case "png":
 		return extractPNGDPI(raw)
 	case "jpeg":
-		return extractJPEGDPI(raw)
+		m := extractJPEGMetadata(raw)
+		return m.dpiX, m.dpiY
 	default:
 		return 0, 0
 	}
@@ -289,10 +337,11 @@ func extractPNGDPI(raw []byte) (float64, float64) {
 	return 0, 0
 }
 
-func extractJPEGDPI(raw []byte) (float64, float64) {
+func extractJPEGMetadata(raw []byte) jpegMetadata {
 	if len(raw) < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
-		return 0, 0
+		return jpegMetadata{}
 	}
+	var meta jpegMetadata
 	pos := 2
 	for pos+4 <= len(raw) {
 		if raw[pos] != 0xFF {
@@ -320,20 +369,98 @@ func extractJPEGDPI(raw []byte) (float64, float64) {
 			break
 		}
 		seg := raw[pos+2 : pos+segLen]
-		if marker == 0xE0 && len(seg) >= 12 && string(seg[:5]) == "JFIF\x00" {
+		if marker == 0xE0 && len(seg) >= 12 && string(seg[:5]) == "JFIF\x00" && meta.dpiX == 0 {
 			units := seg[7]
 			xd := float64(binary.BigEndian.Uint16(seg[8:10]))
 			yd := float64(binary.BigEndian.Uint16(seg[10:12]))
 			switch units {
 			case 1: // dots per inch
-				return sanitizeDPI(xd, yd)
+				meta.dpiX, meta.dpiY = sanitizeDPI(xd, yd)
 			case 2: // dots per cm
-				return sanitizeDPI(xd*2.54, yd*2.54)
+				meta.dpiX, meta.dpiY = sanitizeDPI(xd*2.54, yd*2.54)
+			}
+		}
+		if marker == 0xE1 && len(seg) >= 14 && string(seg[:6]) == "Exif\x00\x00" {
+			orient, ex, ey := parseEXIFHeader(seg[6:])
+			if meta.orientation == 0 && orient >= 1 && orient <= 8 {
+				meta.orientation = orient
+			}
+			if meta.dpiX == 0 && ex > 0 && ey > 0 {
+				meta.dpiX, meta.dpiY = sanitizeDPI(ex, ey)
 			}
 		}
 		pos += segLen
 	}
-	return 0, 0
+	return meta
+}
+
+func parseEXIFHeader(tiff []byte) (orientation int, dpiX, dpiY float64) {
+	if len(tiff) < 8 {
+		return 0, 0, 0
+	}
+	var order binary.ByteOrder
+	switch string(tiff[:2]) {
+	case "II":
+		order = binary.LittleEndian
+	case "MM":
+		order = binary.BigEndian
+	default:
+		return 0, 0, 0
+	}
+	if order.Uint16(tiff[2:4]) != 0x002A {
+		return 0, 0, 0
+	}
+	ifdOff := int(order.Uint32(tiff[4:8]))
+	if ifdOff < 8 || ifdOff+2 > len(tiff) {
+		return 0, 0, 0
+	}
+	count := int(order.Uint16(tiff[ifdOff : ifdOff+2]))
+	resUnit := 2 // EXIF default is inches (2)
+	var rawX, rawY float64
+	for i := 0; i < count; i++ {
+		off := ifdOff + 2 + i*12
+		if off+12 > len(tiff) {
+			break
+		}
+		tag := order.Uint16(tiff[off : off+2])
+		typ := order.Uint16(tiff[off+2 : off+4])
+		cnt := order.Uint32(tiff[off+4 : off+8])
+		switch tag {
+		case 0x0112: // Orientation (SHORT)
+			if typ == 3 && cnt >= 1 {
+				orientation = int(order.Uint16(tiff[off+8 : off+10]))
+			}
+		case 0x0128: // ResolutionUnit (SHORT)
+			if typ == 3 && cnt >= 1 {
+				resUnit = int(order.Uint16(tiff[off+8 : off+10]))
+			}
+		case 0x011A, 0x011B: // XResolution / YResolution (RATIONAL)
+			if typ == 5 && cnt >= 1 {
+				valOff := int(order.Uint32(tiff[off+8 : off+12]))
+				if valOff >= 0 && valOff+8 <= len(tiff) {
+					num := order.Uint32(tiff[valOff : valOff+4])
+					den := order.Uint32(tiff[valOff+4 : valOff+8])
+					if den > 0 {
+						val := float64(num) / float64(den)
+						if tag == 0x011A {
+							rawX = val
+						} else {
+							rawY = val
+						}
+					}
+				}
+			}
+		}
+	}
+	if rawX > 0 && rawY > 0 {
+		switch resUnit {
+		case 2:
+			return orientation, rawX, rawY
+		case 3:
+			return orientation, rawX * 2.54, rawY * 2.54
+		}
+	}
+	return orientation, 0, 0
 }
 
 func sanitizeDPI(x, y float64) (float64, float64) {

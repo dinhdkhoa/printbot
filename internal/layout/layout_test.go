@@ -648,9 +648,9 @@ func encodeWebPWithRect(t *testing.T, w, h int, rect image.Rectangle) []byte {
 
 func TestImageToA4PDF_FormatsAndAutoRotate(t *testing.T) {
 	cases := []struct {
-		name      string
-		imgBytes  []byte
-		wantTall  bool
+		name     string
+		imgBytes []byte
+		wantTall bool
 	}{
 		{
 			name:     "portrait PNG",
@@ -942,5 +942,69 @@ func TestMergePDFs(t *testing.T) {
 	img3 := decodePNG(t, png3)
 	if _, ok := bboxInSubrect(img3, 0, img3.Bounds().Dy()/2, img3.Bounds().Dx(), img3.Bounds().Dy()); !ok {
 		t.Error("expected page 3 (image PDF) ink in lower half")
+	}
+}
+
+func injectJPEGExifApp1(t *testing.T, jpegBytes []byte, orientation uint16, dpi uint32) []byte {
+	t.Helper()
+	if len(jpegBytes) < 2 || jpegBytes[0] != 0xFF || jpegBytes[1] != 0xD8 {
+		t.Fatal("invalid JPEG")
+	}
+	// Little-endian TIFF with 4 IFD0 entries (Orientation, XResolution, YResolution, ResolutionUnit=2).
+	var tiff bytes.Buffer
+	tiff.WriteString("II")
+	tiff.Write([]byte{0x2A, 0x00})             // magic 42
+	tiff.Write([]byte{0x08, 0x00, 0x00, 0x00}) // IFD0 offset = 8
+	tiff.Write([]byte{0x04, 0x00})             // 4 entries
+	valOffset := uint32(8 + 2 + 4*12 + 4)      // after entries + nextIFD=0
+
+	writeShort := func(tag, val uint16) {
+		_ = binary.Write(&tiff, binary.LittleEndian, tag)
+		_ = binary.Write(&tiff, binary.LittleEndian, uint16(3)) // SHORT
+		_ = binary.Write(&tiff, binary.LittleEndian, uint32(1))
+		_ = binary.Write(&tiff, binary.LittleEndian, val)
+		_ = binary.Write(&tiff, binary.LittleEndian, uint16(0))
+	}
+	writeRational := func(tag uint16, off uint32) {
+		_ = binary.Write(&tiff, binary.LittleEndian, tag)
+		_ = binary.Write(&tiff, binary.LittleEndian, uint16(5)) // RATIONAL
+		_ = binary.Write(&tiff, binary.LittleEndian, uint32(1))
+		_ = binary.Write(&tiff, binary.LittleEndian, off)
+	}
+
+	writeShort(0x0112, orientation)
+	writeRational(0x011A, valOffset)
+	writeRational(0x011B, valOffset+8)
+	writeShort(0x0128, 2) // inches
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&tiff, binary.LittleEndian, dpi)
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&tiff, binary.LittleEndian, dpi)
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(1))
+
+	payload := append([]byte("Exif\x00\x00"), tiff.Bytes()...)
+	var out bytes.Buffer
+	out.Write(jpegBytes[:2])
+	out.Write([]byte{0xFF, 0xE1})
+	_ = binary.Write(&out, binary.BigEndian, uint16(len(payload)+2))
+	out.Write(payload)
+	out.Write(jpegBytes[2:])
+	return out.Bytes()
+}
+
+func TestDecodeImage_EXIFOrientationAndDPI(t *testing.T) {
+	// Raw 200x100 landscape JPEG (no JFIF DPI) with EXIF orientation 6 (90 deg CW -> upright 100x200) and 300 DPI.
+	raw := encodeJPEGWithRect(t, 200, 100, image.Rect(10, 10, 190, 90), 0)
+	withExif := injectJPEGExifApp1(t, raw, 6, 300)
+
+	norm, err := layout.DecodeImage(withExif)
+	if err != nil {
+		t.Fatalf("DecodeImage: %v", err)
+	}
+	if norm.Width != 100 || norm.Height != 200 {
+		t.Fatalf("expected EXIF-oriented dims 100x200, got %dx%d", norm.Width, norm.Height)
+	}
+	if norm.DPIX != 300 || norm.DPIY != 300 {
+		t.Fatalf("expected EXIF 300x300 DPI, got %.1fx%.1f", norm.DPIX, norm.DPIY)
 	}
 }

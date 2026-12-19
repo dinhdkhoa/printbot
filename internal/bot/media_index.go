@@ -127,6 +127,12 @@ func (idx *mediaIndex) record(msg *Message, in printInput) cachedMediaItem {
 	return item
 }
 
+func cloneItems(items []cachedMediaItem) []cachedMediaItem {
+	out := make([]cachedMediaItem, len(items))
+	copy(out, items)
+	return out
+}
+
 func (idx *mediaIndex) getGroup(mediaGroupID string) []cachedMediaItem {
 	if mediaGroupID == "" {
 		return nil
@@ -141,9 +147,7 @@ func (idx *mediaIndex) getGroup(mediaGroupID string) []cachedMediaItem {
 	if !ok || len(alb.items) == 0 {
 		return nil
 	}
-	out := make([]cachedMediaItem, len(alb.items))
-	copy(out, alb.items)
-	return out
+	return cloneItems(alb.items)
 }
 
 func (idx *mediaIndex) resolveReply(reply *Message) []cachedMediaItem {
@@ -157,8 +161,7 @@ func (idx *mediaIndex) resolveReply(reply *Message) []cachedMediaItem {
 	if item, ok := idx.byMsg[reply.MessageID]; ok {
 		if item.mediaGroupID != "" {
 			if alb, ok := idx.byGroup[item.mediaGroupID]; ok && len(alb.items) > 0 {
-				out := make([]cachedMediaItem, len(alb.items))
-				copy(out, alb.items)
+				out := cloneItems(alb.items)
 				idx.mu.Unlock()
 				return out
 			}
@@ -169,8 +172,7 @@ func (idx *mediaIndex) resolveReply(reply *Message) []cachedMediaItem {
 
 	if reply.MediaGroupID != "" {
 		if alb, ok := idx.byGroup[reply.MediaGroupID]; ok && len(alb.items) > 0 {
-			out := make([]cachedMediaItem, len(alb.items))
-			copy(out, alb.items)
+			out := cloneItems(alb.items)
 			idx.mu.Unlock()
 			return out
 		}

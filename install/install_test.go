@@ -403,12 +403,22 @@ system          debian-12-standard_12.7-1_amd64.tar.zst
 system          debian-13-standard_13.0-1_amd64.tar.zst
 system          ubuntu-24.04-standard_24.04-2_amd64.tar.zst`
 
-	out, err := runInstallHelper(t, nil, fmt.Sprintf("select_latest_debian_template <<'EOF'\n%s\nEOF", pveamOut))
+	out, err := runInstallHelper(t, nil, fmt.Sprintf("select_latest_debian_template amd64 <<'EOF'\n%s\nEOF", pveamOut))
 	if err != nil {
 		t.Fatalf("select_latest_debian_template failed: %v\n%s", err, out)
 	}
 	if strings.TrimSpace(out) != "debian-13-standard_13.0-1_amd64.tar.zst" {
 		t.Fatalf("got template %q, want debian-13-standard_13.0-1_amd64.tar.zst", strings.TrimSpace(out))
+	}
+
+	pveamArm := `system          debian-12-standard_12.7-1_arm64.tar.zst
+system          debian-13-standard_13.0-1_arm64.tar.zst`
+	outArm, err := runInstallHelper(t, nil, fmt.Sprintf("select_latest_debian_template arm64 <<'EOF'\n%s\nEOF", pveamArm))
+	if err != nil {
+		t.Fatalf("select_latest_debian_template arm64 failed: %v\n%s", err, outArm)
+	}
+	if strings.TrimSpace(outArm) != "debian-13-standard_13.0-1_arm64.tar.zst" {
+		t.Fatalf("got arm64 template %q, want debian-13-standard_13.0-1_arm64.tar.zst", strings.TrimSpace(outArm))
 	}
 }
 

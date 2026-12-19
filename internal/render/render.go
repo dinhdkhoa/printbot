@@ -21,13 +21,13 @@ import (
 )
 
 const (
-	previewDPI      = 150
-	rasterDPI       = 600
-	gridPaddingPx   = 24
-	gridBorderPx    = 2
-	maxTelegramSum  = 9500
-	inputName       = "input.pdf"
-	outputStem      = "page"
+	previewDPI     = 150
+	rasterDPI      = 600
+	gridPaddingPx  = 24
+	gridBorderPx   = 2
+	maxTelegramSum = 9500
+	inputName      = "input.pdf"
+	outputStem     = "page"
 )
 
 // MonoPage holds a 1-bit-per-pixel rasterized page (MSB-first, 0=white, 1=black).
@@ -43,6 +43,20 @@ func PreviewPNG(ctx context.Context, pdfBytes []byte) ([]byte, error) {
 	return RenderPagePNG(ctx, pdfBytes, 1, previewDPI)
 }
 
+func withTempPDF(prefix string, pdfBytes []byte, fn func(tmpDir, inPath, outPrefix string) error) error {
+	tmpDir, err := os.MkdirTemp("", prefix)
+	if err != nil {
+		return fmt.Errorf("create temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	inPath := filepath.Join(tmpDir, inputName)
+	if err := os.WriteFile(inPath, pdfBytes, 0o600); err != nil {
+		return fmt.Errorf("write temp PDF: %w", err)
+	}
+	return fn(tmpDir, inPath, filepath.Join(tmpDir, outputStem))
+}
+
 // PreviewAllPagesPNG renders every page of pdfBytes as a PNG preview.
 // For single-page PDFs it returns page 1 directly; for multi-page PDFs it stitches all pages into a grid PNG.
 func PreviewAllPagesPNG(ctx context.Context, pdfBytes []byte) ([]byte, error) {
@@ -50,59 +64,53 @@ func PreviewAllPagesPNG(ctx context.Context, pdfBytes []byte) ([]byte, error) {
 		return nil, errors.New("empty PDF input")
 	}
 
-	tmpDir, err := os.MkdirTemp("", "printbot-preview-all-*")
-	if err != nil {
-		return nil, fmt.Errorf("create temp dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	inPath := filepath.Join(tmpDir, inputName)
-	if err := os.WriteFile(inPath, pdfBytes, 0o600); err != nil {
-		return nil, fmt.Errorf("write temp PDF: %w", err)
-	}
-
-	outPrefix := filepath.Join(tmpDir, outputStem)
-	if err := runPDFToPPM(ctx, "-png", "-r", strconv.Itoa(previewDPI), "-forcenum", inPath, outPrefix); err != nil {
-		return nil, err
-	}
-
-	matches, err := filepath.Glob(filepath.Join(tmpDir, outputStem+"-*.png"))
-	if err != nil {
-		return nil, fmt.Errorf("glob rendered PNG pages: %w", err)
-	}
-	if len(matches) == 0 {
-		return nil, errors.New("pdftoppm produced no PNG pages")
-	}
-
-	sortByPageNumber(matches, ".png")
-	if len(matches) == 1 {
-		pngBytes, err := os.ReadFile(matches[0])
-		if err != nil {
-			return nil, fmt.Errorf("read rendered PNG: %w", err)
+	var result []byte
+	err := withTempPDF("printbot-preview-all-*", pdfBytes, func(tmpDir, inPath, outPrefix string) error {
+		if err := runPDFToPPM(ctx, "-png", "-r", strconv.Itoa(previewDPI), "-forcenum", inPath, outPrefix); err != nil {
+			return err
 		}
-		return pngBytes, nil
-	}
 
-	imgs := make([]image.Image, 0, len(matches))
-	for _, p := range matches {
-		raw, err := os.ReadFile(p)
+		matches, err := filepath.Glob(filepath.Join(tmpDir, outputStem+"-*.png"))
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", filepath.Base(p), err)
+			return fmt.Errorf("glob rendered PNG pages: %w", err)
 		}
-		img, err := png.Decode(bytes.NewReader(raw))
-		if err != nil {
-			return nil, fmt.Errorf("decode %s: %w", filepath.Base(p), err)
+		if len(matches) == 0 {
+			return errors.New("pdftoppm produced no PNG pages")
 		}
-		imgs = append(imgs, img)
-	}
 
-	stitched := stitchPageGrid(imgs)
-	var out bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := enc.Encode(&out, stitched); err != nil {
-		return nil, fmt.Errorf("encode stitched PNG: %w", err)
-	}
-	return out.Bytes(), nil
+		sortByPageNumber(matches, ".png")
+		if len(matches) == 1 {
+			pngBytes, err := os.ReadFile(matches[0])
+			if err != nil {
+				return fmt.Errorf("read rendered PNG: %w", err)
+			}
+			result = pngBytes
+			return nil
+		}
+
+		imgs := make([]image.Image, 0, len(matches))
+		for _, p := range matches {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return fmt.Errorf("read %s: %w", filepath.Base(p), err)
+			}
+			img, err := png.Decode(bytes.NewReader(raw))
+			if err != nil {
+				return fmt.Errorf("decode %s: %w", filepath.Base(p), err)
+			}
+			imgs = append(imgs, img)
+		}
+
+		stitched := stitchPageGrid(imgs)
+		var out bytes.Buffer
+		enc := png.Encoder{CompressionLevel: png.BestSpeed}
+		if err := enc.Encode(&out, stitched); err != nil {
+			return fmt.Errorf("encode stitched PNG: %w", err)
+		}
+		result = out.Bytes()
+		return nil
+	})
+	return result, err
 }
 
 func stitchPageGrid(imgs []image.Image) image.Image {
@@ -163,28 +171,20 @@ func RenderPagePNG(ctx context.Context, pdfBytes []byte, page int, dpi int) ([]b
 		dpi = previewDPI
 	}
 
-	tmpDir, err := os.MkdirTemp("", "printbot-preview-*")
-	if err != nil {
-		return nil, fmt.Errorf("create temp dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	inPath := filepath.Join(tmpDir, inputName)
-	if err := os.WriteFile(inPath, pdfBytes, 0o600); err != nil {
-		return nil, fmt.Errorf("write temp PDF: %w", err)
-	}
-
-	outPrefix := filepath.Join(tmpDir, outputStem)
-	pageStr := strconv.Itoa(page)
-	if err := runPDFToPPM(ctx, "-png", "-r", strconv.Itoa(dpi), "-f", pageStr, "-l", pageStr, "-singlefile", inPath, outPrefix); err != nil {
-		return nil, err
-	}
-
-	pngBytes, err := os.ReadFile(outPrefix + ".png")
-	if err != nil {
-		return nil, fmt.Errorf("read rendered PNG: %w", err)
-	}
-	return pngBytes, nil
+	var result []byte
+	err := withTempPDF("printbot-preview-*", pdfBytes, func(_ string, inPath, outPrefix string) error {
+		pageStr := strconv.Itoa(page)
+		if err := runPDFToPPM(ctx, "-png", "-r", strconv.Itoa(dpi), "-f", pageStr, "-l", pageStr, "-singlefile", inPath, outPrefix); err != nil {
+			return err
+		}
+		pngBytes, err := os.ReadFile(outPrefix + ".png")
+		if err != nil {
+			return fmt.Errorf("read rendered PNG: %w", err)
+		}
+		result = pngBytes
+		return nil
+	})
+	return result, err
 }
 
 // RasterizeMono600 renders every page of pdfBytes at 600 DPI monochrome using pdftoppm.
@@ -193,45 +193,37 @@ func RasterizeMono600(ctx context.Context, pdfBytes []byte) ([]MonoPage, error) 
 		return nil, errors.New("empty PDF input")
 	}
 
-	tmpDir, err := os.MkdirTemp("", "printbot-raster-*")
-	if err != nil {
-		return nil, fmt.Errorf("create temp dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	inPath := filepath.Join(tmpDir, inputName)
-	if err := os.WriteFile(inPath, pdfBytes, 0o600); err != nil {
-		return nil, fmt.Errorf("write temp PDF: %w", err)
-	}
-
-	outPrefix := filepath.Join(tmpDir, outputStem)
-	if err := runPDFToPPM(ctx, "-mono", "-r", strconv.Itoa(rasterDPI), "-forcenum", inPath, outPrefix); err != nil {
-		return nil, err
-	}
-
-	matches, err := filepath.Glob(filepath.Join(tmpDir, outputStem+"-*.pbm"))
-	if err != nil {
-		return nil, fmt.Errorf("glob rendered pages: %w", err)
-	}
-	if len(matches) == 0 {
-		return nil, errors.New("pdftoppm produced no PBM pages")
-	}
-
-	sortByPageNumber(matches, ".pbm")
-
-	pages := make([]MonoPage, 0, len(matches))
-	for _, pbmPath := range matches {
-		raw, err := os.ReadFile(pbmPath)
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", filepath.Base(pbmPath), err)
+	var pages []MonoPage
+	err := withTempPDF("printbot-raster-*", pdfBytes, func(tmpDir, inPath, outPrefix string) error {
+		if err := runPDFToPPM(ctx, "-mono", "-r", strconv.Itoa(rasterDPI), "-forcenum", inPath, outPrefix); err != nil {
+			return err
 		}
-		page, err := parsePBM(raw)
+
+		matches, err := filepath.Glob(filepath.Join(tmpDir, outputStem+"-*.pbm"))
 		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", filepath.Base(pbmPath), err)
+			return fmt.Errorf("glob rendered pages: %w", err)
 		}
-		pages = append(pages, page)
-	}
-	return pages, nil
+		if len(matches) == 0 {
+			return errors.New("pdftoppm produced no PBM pages")
+		}
+
+		sortByPageNumber(matches, ".pbm")
+
+		pages = make([]MonoPage, 0, len(matches))
+		for _, pbmPath := range matches {
+			raw, err := os.ReadFile(pbmPath)
+			if err != nil {
+				return fmt.Errorf("read %s: %w", filepath.Base(pbmPath), err)
+			}
+			page, err := parsePBM(raw)
+			if err != nil {
+				return fmt.Errorf("parse %s: %w", filepath.Base(pbmPath), err)
+			}
+			pages = append(pages, page)
+		}
+		return nil
+	})
+	return pages, err
 }
 
 func runPDFToPPM(ctx context.Context, args ...string) error {
