@@ -28,12 +28,12 @@ die() {
 
 wt_msg() {
 	local text="$1"
-	whiptail --title "$WT_TITLE" --msgbox "$text" 14 70
+	whiptail --title "$WT_TITLE" --msgbox "$text" 14 70 1>&2
 }
 
 wt_yesno() {
 	local text="$1"
-	whiptail --title "$WT_TITLE" --yesno "$text" 14 70
+	whiptail --title "$WT_TITLE" --yesno "$text" 14 70 1>&2
 }
 
 wt_input() {
@@ -541,8 +541,9 @@ prompt_group_id() {
 	local group_id=""
 
 	while true; do
-		if wt_yesno "Group ID Detection:\n\n1. Open @BotFather and confirm /setprivacy is set to Disable for @${bot_username}.\n2. Add @${bot_username} to your target Telegram group.\n3. Send /print in that group now.\n\nChoose Yes to auto-detect Group ID via Telegram, or No to enter the numeric Group ID manually."; then
-			wt_msg "Waiting up to 60 seconds for /print in your group after you press OK..."
+		if wt_yesno "Group ID Detection:\n\n1. Open @BotFather and confirm /setprivacy is set to Disable for @${bot_username}.\n2. Add @${bot_username} to a Telegram GROUP (not a 1-on-1 DM).\n3. Send /print inside that group.\n\nChoose Yes to auto-detect Group ID via Telegram, or No to enter the numeric Group ID manually."; then
+			wt_msg "Press OK, then send /print inside your Telegram GROUP within 60 seconds.\n\n(Sending /print in a direct message to @${bot_username} is ignored.)"
+			log "Waiting up to 60s for /print in a Telegram group..."
 			if group_id="$(poll_group_id "$token" 60 2)"; then
 				printf '%s\n' "$group_id"
 				return 0
