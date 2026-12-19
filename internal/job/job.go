@@ -17,24 +17,41 @@ const (
 )
 
 var (
-	ErrNotFound = errors.New("job not found")
-	ErrExpired  = errors.New("job expired")
+	ErrNotFound       = errors.New("job not found")
+	ErrExpired        = errors.New("job expired")
+	ErrAlreadyPrinted = errors.New("job already printed")
 )
 
 // Job represents a pending or printed print job in memory.
 type Job struct {
-	ID            string
-	ChatID        int64
-	UserID        int64
-	PreviewMsgID  int
-	FileName      string
-	Mode          Mode
-	RawPDFBytes   []byte
-	LabelPDFBytes []byte
-	PDFBytes      []byte
-	CreatedAt     time.Time
-	ExpiresAt     time.Time
-	Printed       bool
+	ID               string
+	ChatID           int64
+	UserID           int64
+	PreviewMsgID     int
+	FileName         string
+	Mode             Mode
+	Copies           int
+	Duplex           bool
+	LowResPhoto      bool
+	SourceImageBytes []byte
+	RawPDFBytes      []byte
+	LabelPDFBytes    []byte
+	PDFBytes         []byte
+	CreatedAt        time.Time
+	ExpiresAt        time.Time
+	Printed          bool
+}
+
+// CreateParams configures initial metadata and payloads when creating a print job.
+type CreateParams struct {
+	ChatID           int64
+	UserID           int64
+	FileName         string
+	Mode             Mode
+	LowResPhoto      bool
+	SourceImageBytes []byte
+	RawPDFBytes      []byte
+	LabelPDFBytes    []byte
 }
 
 // Store keeps pending print jobs in memory with TTL expiration.
@@ -64,33 +81,51 @@ func (s *Store) Create(chatID, userID int64, fileName string, pdfBytes []byte) (
 
 // CreateWithMode stores a new pending job with its initial mode and optional precomputed label PDF.
 func (s *Store) CreateWithMode(chatID, userID int64, fileName string, mode Mode, rawPDF, labelPDF []byte) (*Job, error) {
+	return s.CreateWithParams(CreateParams{
+		ChatID:        chatID,
+		UserID:        userID,
+		FileName:      fileName,
+		Mode:          mode,
+		RawPDFBytes:   rawPDF,
+		LabelPDFBytes: labelPDF,
+	})
+}
+
+// CreateWithParams stores a new pending job configured by p and returns a copy of it.
+func (s *Store) CreateWithParams(p CreateParams) (*Job, error) {
 	id, err := newID()
 	if err != nil {
 		return nil, err
 	}
+	mode := p.Mode
 	if mode != ModeLabel {
 		mode = ModeA4
 	}
 
 	now := s.now()
-	rawCopy := cloneBytes(rawPDF)
-	labelCopy := cloneBytes(labelPDF)
+	rawCopy := cloneBytes(p.RawPDFBytes)
+	labelCopy := cloneBytes(p.LabelPDFBytes)
+	imgCopy := cloneBytes(p.SourceImageBytes)
 	active := rawCopy
 	if mode == ModeLabel && len(labelCopy) > 0 {
 		active = labelCopy
 	}
 
 	j := &Job{
-		ID:            id,
-		ChatID:        chatID,
-		UserID:        userID,
-		FileName:      fileName,
-		Mode:          mode,
-		RawPDFBytes:   rawCopy,
-		LabelPDFBytes: labelCopy,
-		PDFBytes:      active,
-		CreatedAt:     now,
-		ExpiresAt:     now.Add(s.ttl),
+		ID:               id,
+		ChatID:           p.ChatID,
+		UserID:           p.UserID,
+		FileName:         p.FileName,
+		Mode:             mode,
+		Copies:           1,
+		Duplex:           false,
+		LowResPhoto:      p.LowResPhoto,
+		SourceImageBytes: imgCopy,
+		RawPDFBytes:      rawCopy,
+		LabelPDFBytes:    labelCopy,
+		PDFBytes:         active,
+		CreatedAt:        now,
+		ExpiresAt:        now.Add(s.ttl),
 	}
 
 	s.mu.Lock()
@@ -140,6 +175,26 @@ func (s *Store) SetMode(id string, mode Mode, outputPDF []byte) (*Job, error) {
 		}
 	}
 	j.Mode = mode
+	cp := *j
+	return &cp, nil
+}
+
+// SetOptions updates Full-A4 copies (1..3) and double-sided preference for an active, unprinted job.
+func (s *Store) SetOptions(id string, copies int, duplex bool) (*Job, error) {
+	if copies < 1 || copies > 3 {
+		return nil, errors.New("copies must be between 1 and 3")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := s.getActiveLocked(id, s.now())
+	if err != nil {
+		return nil, err
+	}
+	if j.Printed {
+		return nil, ErrAlreadyPrinted
+	}
+	j.Copies = copies
+	j.Duplex = duplex
 	cp := *j
 	return &cp, nil
 }

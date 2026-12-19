@@ -117,18 +117,27 @@ func testIPPResponse(reqID uint32, statusCode uint16, attrs map[string][]string,
 }
 
 type parsedIPPReq struct {
-	OpID     uint16
-	ReqID    uint32
-	DocFmt   string
-	Payload  []byte
+	OpID       uint16
+	ReqID      uint32
+	DocFmt     string
+	Copies     int32
+	CopiesTag  byte
+	CopiesGrp  byte
+	Sides      string
+	SidesTag   byte
+	SidesGrp   byte
+	Payload    []byte
 }
 
 func parseIPPRequest(data []byte) parsedIPPReq {
 	opID := binary.BigEndian.Uint16(data[2:4])
 	reqID := binary.BigEndian.Uint32(data[4:8])
 	pos := 8
-	var docFmt string
+	var docFmt, sides string
+	var copies int32
+	var copiesTag, copiesGrp, sidesTag, sidesGrp byte
 	var curName string
+	var curGroup byte
 	for pos < len(data) {
 		tag := data[pos]
 		pos++
@@ -136,6 +145,8 @@ func parseIPPRequest(data []byte) parsedIPPReq {
 			break
 		}
 		if tag <= 0x0f {
+			curGroup = tag
+			curName = ""
 			continue
 		}
 		nameLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
@@ -148,15 +159,32 @@ func parseIPPRequest(data []byte) parsedIPPReq {
 		pos += 2
 		val := data[pos : pos+valLen]
 		pos += valLen
-		if curName == "document-format" {
+		switch curName {
+		case "document-format":
 			docFmt = string(val)
+		case "copies":
+			copiesTag = tag
+			copiesGrp = curGroup
+			if len(val) == 4 {
+				copies = int32(binary.BigEndian.Uint32(val))
+			}
+		case "sides":
+			sidesTag = tag
+			sidesGrp = curGroup
+			sides = string(val)
 		}
 	}
 	return parsedIPPReq{
-		OpID:    opID,
-		ReqID:   reqID,
-		DocFmt:  docFmt,
-		Payload: data[pos:],
+		OpID:      opID,
+		ReqID:     reqID,
+		DocFmt:    docFmt,
+		Copies:    copies,
+		CopiesTag: copiesTag,
+		CopiesGrp: copiesGrp,
+		Sides:     sides,
+		SidesTag:  sidesTag,
+		SidesGrp:  sidesGrp,
+		Payload:   data[pos:],
 	}
 }
 
@@ -695,5 +723,73 @@ func TestPrintJobPWGRasterRetriesBusyPrintJob(t *testing.T) {
 	}
 	if captured.DocFmt != "image/pwg-raster" {
 		t.Fatalf("DocFmt = %q, want image/pwg-raster", captured.DocFmt)
+	}
+}
+
+func TestPrintJobWithOptionsEncodesJobAttributes(t *testing.T) {
+	cases := []struct {
+		name       string
+		opts       ipp.PrintOptions
+		wantCopies int32
+		wantSides  string
+	}{
+		{
+			name:       "default zero options",
+			opts:       ipp.PrintOptions{},
+			wantCopies: 1,
+			wantSides:  "one-sided",
+		},
+		{
+			name:       "copies 2 duplex on",
+			opts:       ipp.PrintOptions{Copies: 2, Duplex: true},
+			wantCopies: 2,
+			wantSides:  "two-sided-long-edge",
+		},
+		{
+			name:       "copies 3 single-sided",
+			opts:       ipp.PrintOptions{Copies: 3, Duplex: false},
+			wantCopies: 3,
+			wantSides:  "one-sided",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured parsedIPPReq
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				req := parseIPPRequest(body)
+				w.Header().Set("Content-Type", "application/ipp")
+				switch req.OpID {
+				case 0x000B:
+					_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, map[string][]string{
+						"printer-name":              {"Brother HL-L2360DW"},
+						"printer-state-reasons":     {"none"},
+						"document-format-supported": {"application/pdf"},
+					}, 3))
+				case 0x0002:
+					captured = req
+					_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, nil, 0))
+				}
+			}))
+			defer srv.Close()
+
+			client, err := ipp.NewClient(srv.URL+"/ipp/print", srv.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.PrintJobWithOptions(context.Background(), "doc.pdf", minimalPDF(), tc.opts); err != nil {
+				t.Fatalf("PrintJobWithOptions: %v", err)
+			}
+
+			if captured.CopiesGrp != 0x02 || captured.CopiesTag != 0x21 || captured.Copies != tc.wantCopies {
+				t.Fatalf("copies = (grp=0x%02x, tag=0x%02x, val=%d), want (0x02, 0x21, %d)",
+					captured.CopiesGrp, captured.CopiesTag, captured.Copies, tc.wantCopies)
+			}
+			if captured.SidesGrp != 0x02 || captured.SidesTag != 0x44 || captured.Sides != tc.wantSides {
+				t.Fatalf("sides = (grp=0x%02x, tag=0x%02x, val=%q), want (0x02, 0x44, %q)",
+					captured.SidesGrp, captured.SidesTag, captured.Sides, tc.wantSides)
+			}
+		})
 	}
 }

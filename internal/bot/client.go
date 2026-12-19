@@ -156,6 +156,20 @@ func (c *Client) EditMessageMedia(ctx context.Context, chatID int64, messageID i
 	return c.postMultipartPhoto(ctx, "editMessageMedia", fields, "media", fileName, pngBytes, markup)
 }
 
+// EditMessageReplyMarkup updates only the inline keyboard on an existing message.
+func (c *Client) EditMessageReplyMarkup(ctx context.Context, chatID int64, messageID int, markup *InlineKeyboardMarkup) (Message, error) {
+	payload := map[string]any{
+		"chat_id":    chatID,
+		"message_id": messageID,
+	}
+	if markup != nil {
+		payload["reply_markup"] = markup
+	}
+	var out Message
+	err := c.callJSON(ctx, "editMessageReplyMarkup", payload, &out)
+	return out, err
+}
+
 func (c *Client) postMultipartPhoto(ctx context.Context, method string, fields map[string]string, fileField, fileName string, pngBytes []byte, markup *InlineKeyboardMarkup) (Message, error) {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)

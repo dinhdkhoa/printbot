@@ -3,9 +3,12 @@ package layout_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"math"
 	"testing"
@@ -493,4 +496,319 @@ func mustPreviewPNG(t *testing.T, pdf []byte) []byte {
 		t.Fatalf("PreviewPNG: %v", err)
 	}
 	return b
+}
+
+func drawRectImage(w, h int, rect image.Rectangle) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	white := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	black := color.RGBA{R: 0, G: 0, B: 0, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if image.Pt(x, y).In(rect) {
+				img.SetRGBA(x, y, black)
+			} else {
+				img.SetRGBA(x, y, white)
+			}
+		}
+	}
+	return img
+}
+
+func encodePNGWithRect(t *testing.T, w, h int, rect image.Rectangle, dpi int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, drawRectImage(w, h, rect)); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	raw := buf.Bytes()
+	if dpi <= 0 {
+		return raw
+	}
+	// Insert pHYs chunk immediately after IHDR (8-byte sig + 25-byte IHDR = 33).
+	ppm := uint32(math.Round(float64(dpi) / 0.0254))
+	var phys [9]byte
+	binary.BigEndian.PutUint32(phys[0:4], ppm)
+	binary.BigEndian.PutUint32(phys[4:8], ppm)
+	phys[8] = 1 // meter
+
+	var chunk bytes.Buffer
+	_ = binary.Write(&chunk, binary.BigEndian, uint32(9))
+	chunk.WriteString("pHYs")
+	chunk.Write(phys[:])
+	crc := crc32.ChecksumIEEE(append([]byte("pHYs"), phys[:]...))
+	_ = binary.Write(&chunk, binary.BigEndian, crc)
+
+	var out bytes.Buffer
+	out.Write(raw[:33])
+	out.Write(chunk.Bytes())
+	out.Write(raw[33:])
+	return out.Bytes()
+}
+
+func encodeJPEGWithRect(t *testing.T, w, h int, rect image.Rectangle, dpi int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, drawRectImage(w, h, rect), &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	raw := buf.Bytes()
+	if dpi <= 0 {
+		return raw
+	}
+	// Insert JFIF APP0 marker after SOI (FF D8).
+	var app0 bytes.Buffer
+	app0.Write([]byte{0xFF, 0xE0, 0x00, 0x10})
+	app0.WriteString("JFIF\x00")
+	app0.Write([]byte{1, 1, 1}) // version 1.1, unit 1 = DPI
+	_ = binary.Write(&app0, binary.BigEndian, uint16(dpi))
+	_ = binary.Write(&app0, binary.BigEndian, uint16(dpi))
+	app0.Write([]byte{0, 0})
+
+	var out bytes.Buffer
+	out.Write(raw[:2])
+	out.Write(app0.Bytes())
+	out.Write(raw[2:])
+	return out.Bytes()
+}
+
+// encodeWebPWithRect creates a valid lossless VP8L WebP image with a black rect on white background.
+func encodeWebPWithRect(t *testing.T, w, h int, rect image.Rectangle) []byte {
+	t.Helper()
+	var bits uint64
+	var nBits uint
+	var bs bytes.Buffer
+	writeBits := func(val uint32, n uint) {
+		bits |= uint64(val) << nBits
+		nBits += n
+		for nBits >= 8 {
+			bs.WriteByte(byte(bits & 0xff))
+			bits >>= 8
+			nBits -= 8
+		}
+	}
+
+	// VP8L signature + width/height header.
+	bs.WriteByte(0x2f)
+	hdr := uint32(w-1) | (uint32(h-1) << 14)
+	_ = binary.Write(&bs, binary.LittleEndian, hdr)
+
+	// No transforms (0), no color cache (0), no meta-Huffman (0).
+	writeBits(0, 1)
+	writeBits(0, 1)
+	writeBits(0, 1)
+
+	// Simple 2-symbol trees for G, R, B (0x00 -> code 0, 0xff -> code 1).
+	for i := 0; i < 3; i++ {
+		writeBits(1, 1)    // is_simple = 1
+		writeBits(1, 1)    // num_symbols - 1 = 1 (2 symbols)
+		writeBits(1, 1)    // is_first_8bits = 1
+		writeBits(0x00, 8) // symbol 0
+		writeBits(0xff, 8) // symbol 1
+	}
+	// Simple 1-symbol tree for Alpha (0xff).
+	writeBits(1, 1)
+	writeBits(0, 1)
+	writeBits(1, 1)
+	writeBits(0xff, 8)
+	// Simple 1-symbol tree for Distance (0).
+	writeBits(1, 1)
+	writeBits(0, 1)
+	writeBits(0, 1)
+	writeBits(0, 1)
+
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			v := uint32(1) // white
+			if image.Pt(x, y).In(rect) {
+				v = 0 // black
+			}
+			writeBits(v, 1) // G
+			writeBits(v, 1) // R
+			writeBits(v, 1) // B
+		}
+	}
+	if nBits > 0 {
+		bs.WriteByte(byte(bits & 0xff))
+	}
+
+	vp8l := bs.Bytes()
+	var riff bytes.Buffer
+	riff.WriteString("RIFF")
+	pad := len(vp8l) & 1
+	_ = binary.Write(&riff, binary.LittleEndian, uint32(4+8+len(vp8l)+pad))
+	riff.WriteString("WEBP")
+	riff.WriteString("VP8L")
+	_ = binary.Write(&riff, binary.LittleEndian, uint32(len(vp8l)))
+	riff.Write(vp8l)
+	if pad != 0 {
+		riff.WriteByte(0)
+	}
+	return riff.Bytes()
+}
+
+func TestImageToA4PDF_FormatsAndAutoRotate(t *testing.T) {
+	cases := []struct {
+		name      string
+		imgBytes  []byte
+		wantTall  bool
+	}{
+		{
+			name:     "portrait PNG",
+			imgBytes: encodePNGWithRect(t, 400, 600, image.Rect(20, 20, 380, 580), 0),
+			wantTall: true,
+		},
+		{
+			name:     "landscape JPEG auto-rotated to portrait A4",
+			imgBytes: encodeJPEGWithRect(t, 1200, 600, image.Rect(40, 40, 1160, 560), 0),
+			wantTall: true,
+		},
+		{
+			name:     "landscape WebP auto-rotated to portrait A4",
+			imgBytes: encodeWebPWithRect(t, 600, 300, image.Rect(20, 20, 580, 280)),
+			wantTall: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pdfBytes, err := layout.ImageToA4PDF(tc.imgBytes)
+			if err != nil {
+				t.Fatalf("ImageToA4PDF: %v", err)
+			}
+			conf := model.NewDefaultConfiguration()
+			conf.ValidationMode = model.ValidationRelaxed
+			dims, err := api.PageDims(bytes.NewReader(pdfBytes), conf)
+			if err != nil || len(dims) != 1 {
+				t.Fatalf("PageDims: dims=%v err=%v", dims, err)
+			}
+			if math.Abs(dims[0].Width/mmToPt-210.0) > 0.5 || math.Abs(dims[0].Height/mmToPt-297.0) > 0.5 {
+				t.Fatalf("unexpected page dims %.2f x %.2f mm", dims[0].Width/mmToPt, dims[0].Height/mmToPt)
+			}
+
+			img := decodePNG(t, mustPreviewPNG(t, pdfBytes))
+			b := img.Bounds()
+			box, ok := bboxInSubrect(img, 0, 0, b.Dx(), b.Dy())
+			if !ok {
+				t.Fatal("expected ink on Full A4 rendered image")
+			}
+			if tc.wantTall && box.Dy() <= box.Dx() {
+				t.Fatalf("expected portrait/rotated fit (height > width), got bbox %v", box)
+			}
+			// Must fit without clipping margins (content rect has margin inside image).
+			if box.Min.X <= 0 || box.Min.Y <= 0 || box.Max.X >= b.Dx() || box.Max.Y >= b.Dy() {
+				t.Fatalf("expected fit without edge clipping, got bbox %v in bounds %v", box, b)
+			}
+		})
+	}
+}
+
+func TestImageToLabelPDF_CropScaleAndCutLines(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. PNG with wide white margins: content 200x260 px -> 70.56 x 91.72 mm at 72 DPI (not enlarged).
+	pngBytes := encodePNGWithRect(t, 800, 800, image.Rect(300, 270, 500, 530), 0)
+	outPNG, err := layout.ImageToLabelPDF(ctx, pngBytes)
+	if err != nil {
+		t.Fatalf("ImageToLabelPDF(PNG): %v", err)
+	}
+	img1 := decodePNG(t, mustPreviewPNG(t, outPNG))
+	b1 := img1.Bounds()
+	box1, ok := bboxInSubrect(img1, 0, 0, b1.Dx()/2-4, b1.Dy()/2-4)
+	if !ok {
+		t.Fatal("expected label in TL quarter for PNG")
+	}
+	gotW1 := float64(box1.Dx()) / float64(b1.Dx()) * 210.0
+	gotH1 := float64(box1.Dy()) / float64(b1.Dy()) * 297.0
+	if math.Abs(gotW1-70.56) > 2.0 || math.Abs(gotH1-91.72) > 2.0 {
+		t.Fatalf("PNG cropped label size = %.2f x %.2f mm, want ~70.56 x 91.72 mm", gotW1, gotH1)
+	}
+	if _, ok := bboxInSubrect(img1, b1.Dx()/2+4, 0, b1.Dx(), b1.Dy()/2-4); ok {
+		t.Fatal("unexpected ink in TR quarter")
+	}
+
+	// 2. JPEG with 300 DPI metadata: 900x1200 px canvas, 600x900 px content = 50.8 x 76.2 mm.
+	jpgBytes := encodeJPEGWithRect(t, 900, 1200, image.Rect(150, 150, 750, 1050), 300)
+	outJPG, err := layout.ImageToLabelPDF(ctx, jpgBytes)
+	if err != nil {
+		t.Fatalf("ImageToLabelPDF(JPG): %v", err)
+	}
+	img2 := decodePNG(t, mustPreviewPNG(t, outJPG))
+	b2 := img2.Bounds()
+	box2, ok := bboxInSubrect(img2, 0, 0, b2.Dx()/2-4, b2.Dy()/2-4)
+	if !ok {
+		t.Fatal("expected label in TL quarter for JPG")
+	}
+	gotW2 := float64(box2.Dx()) / float64(b2.Dx()) * 210.0
+	gotH2 := float64(box2.Dy()) / float64(b2.Dy()) * 297.0
+	if math.Abs(gotW2-50.8) > 2.0 || math.Abs(gotH2-76.2) > 2.0 {
+		t.Fatalf("JPG 300-DPI label size = %.2f x %.2f mm, want ~50.8 x 76.2 mm", gotW2, gotH2)
+	}
+
+	// 3. Oversized landscape WebP: 800x400 px -> auto-rotates & shrinks into TL quarter without spilling.
+	webpBytes := encodeWebPWithRect(t, 800, 400, image.Rect(20, 20, 780, 380))
+	outWebP, err := layout.ImageToLabelPDF(ctx, webpBytes)
+	if err != nil {
+		t.Fatalf("ImageToLabelPDF(WebP): %v", err)
+	}
+	img3 := decodePNG(t, mustPreviewPNG(t, outWebP))
+	b3 := img3.Bounds()
+	box3, ok := bboxInSubrect(img3, 0, 0, b3.Dx()/2-4, b3.Dy()/2-4)
+	if !ok {
+		t.Fatal("expected label in TL quarter for WebP")
+	}
+	if box3.Dy() <= box3.Dx() {
+		t.Fatalf("expected oversized landscape WebP to rotate to portrait inside TL quarter, got %v", box3)
+	}
+	if _, ok := bboxInSubrect(img3, b3.Dx()/2+4, 0, b3.Dx(), b3.Dy()/2-4); ok {
+		t.Fatal("oversized WebP spilled into TR quarter")
+	}
+	if _, ok := bboxInSubrect(img3, 0, b3.Dy()/2+4, b3.Dx()/2-4, b3.Dy()); ok {
+		t.Fatal("oversized WebP spilled into BL quarter")
+	}
+}
+
+func TestGuessImageMode(t *testing.T) {
+	cases := []struct {
+		name     string
+		imgBytes []byte
+		want     job.Mode
+	}{
+		{
+			name:     "small graphic label without DPI",
+			imgBytes: encodePNGWithRect(t, 200, 280, image.Rect(10, 10, 190, 270), 0),
+			want:     job.ModeLabel,
+		},
+		{
+			name:     "300 DPI 900x1300 shipping label",
+			imgBytes: encodePNGWithRect(t, 900, 1300, image.Rect(50, 50, 850, 1250), 300),
+			want:     job.ModeLabel,
+		},
+		{
+			name:     "embedded small label on large white canvas",
+			imgBytes: encodePNGWithRect(t, 1200, 1700, image.Rect(50, 50, 500, 700), 0),
+			want:     job.ModeLabel,
+		},
+		{
+			name:     "full-bleed landscape photo",
+			imgBytes: encodeJPEGWithRect(t, 1600, 1200, image.Rect(0, 0, 1600, 1200), 0),
+			want:     job.ModeA4,
+		},
+		{
+			name:     "300 DPI full A4 document scan",
+			imgBytes: encodePNGWithRect(t, 2480, 3508, image.Rect(100, 100, 2380, 3408), 300),
+			want:     job.ModeA4,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := layout.GuessImageMode(tc.imgBytes)
+			if err != nil {
+				t.Fatalf("GuessImageMode: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("GuessImageMode = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }

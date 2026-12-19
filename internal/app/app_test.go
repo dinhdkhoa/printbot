@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"math"
@@ -138,6 +140,23 @@ func (e editedMedia) findButton(substr string) (inlineButton, bool) {
 	return inlineButton{}, false
 }
 
+type editedMarkup struct {
+	ChatID    int64            `json:"chat_id"`
+	MessageID int              `json:"message_id"`
+	Buttons   [][]inlineButton `json:"-"`
+}
+
+func (e editedMarkup) findButton(substr string) (inlineButton, bool) {
+	for _, row := range e.Buttons {
+		for _, btn := range row {
+			if strings.Contains(btn.Text, substr) {
+				return btn, true
+			}
+		}
+	}
+	return inlineButton{}, false
+}
+
 type sentMessage struct {
 	ChatID       int64  `json:"chat_id"`
 	ReplyToMsgID int    `json:"reply_to_message_id"`
@@ -165,12 +184,14 @@ type mockTelegram struct {
 	updates      []json.RawMessage
 	getFileCalls int
 	downloads    int
-	photos       []sentPhoto
-	edited       []editedMedia
-	messages     []sentMessage
-	callbacks    []answeredCB
-	failGetMe    bool
-	nextMsgID    int
+	photos        []sentPhoto
+	edited        []editedMedia
+	editedMarkups []editedMarkup
+	messages      []sentMessage
+	callbacks     []answeredCB
+	requestedIDs  []string
+	failGetMe     bool
+	nextMsgID     int
 }
 
 func newMockTelegram(token, username string) *mockTelegram {
@@ -264,6 +285,7 @@ func (m *mockTelegram) handler() http.Handler {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			m.mu.Lock()
 			m.getFileCalls++
+			m.requestedIDs = append(m.requestedIDs, req.FileID)
 			data, ok := m.files[req.FileID]
 			m.mu.Unlock()
 			if !ok {
@@ -348,6 +370,24 @@ func (m *mockTelegram) handler() http.Handler {
 			m.mu.Unlock()
 			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%s}}`, r.FormValue("message_id"))
 
+		case "editMessageReplyMarkup":
+			var req struct {
+				ChatID      int64 `json:"chat_id"`
+				MessageID   int   `json:"message_id"`
+				ReplyMarkup struct {
+					InlineKeyboard [][]inlineButton `json:"inline_keyboard"`
+				} `json:"reply_markup"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			m.mu.Lock()
+			m.editedMarkups = append(m.editedMarkups, editedMarkup{
+				ChatID:    req.ChatID,
+				MessageID: req.MessageID,
+				Buttons:   req.ReplyMarkup.InlineKeyboard,
+			})
+			m.mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, req.MessageID)
+
 		case "sendMessage":
 			var msg sentMessage
 			_ = json.NewDecoder(r.Body).Decode(&msg)
@@ -379,6 +419,8 @@ func tErr(w http.ResponseWriter, err error) {
 
 type capturedPrintJob struct {
 	DocFormat string
+	Copies    int32
+	Sides     string
 	Payload   []byte
 }
 
@@ -442,18 +484,24 @@ func (p *mockIPPPrinter) handler() http.Handler {
 				"document-format-supported": formats,
 			}, state))
 		case 0x0002:
-			docFmt, payload := extractPrintJob(body)
+			docFmt, copies, sides, payload := extractPrintJob(body)
 			p.mu.Lock()
-			p.jobs = append(p.jobs, capturedPrintJob{DocFormat: docFmt, Payload: payload})
+			p.jobs = append(p.jobs, capturedPrintJob{
+				DocFormat: docFmt,
+				Copies:    copies,
+				Sides:     sides,
+				Payload:   payload,
+			})
 			p.mu.Unlock()
 			_, _ = w.Write(buildIPPResp(reqID, 0x0000, nil, 0))
 		}
 	})
 }
 
-func extractPrintJob(data []byte) (string, []byte) {
+func extractPrintJob(data []byte) (string, int32, string, []byte) {
 	pos := 8
-	var curName, docFmt string
+	var curName, docFmt, sides string
+	var copies int32
 	for pos < len(data) {
 		tag := data[pos]
 		pos++
@@ -461,6 +509,7 @@ func extractPrintJob(data []byte) (string, []byte) {
 			break
 		}
 		if tag <= 0x0f {
+			curName = ""
 			continue
 		}
 		nLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
@@ -473,11 +522,18 @@ func extractPrintJob(data []byte) (string, []byte) {
 		pos += 2
 		val := data[pos : pos+vLen]
 		pos += vLen
-		if curName == "document-format" {
+		switch curName {
+		case "document-format":
 			docFmt = string(val)
+		case "copies":
+			if len(val) == 4 {
+				copies = int32(binary.BigEndian.Uint32(val))
+			}
+		case "sides":
+			sides = string(val)
 		}
 	}
-	return docFmt, data[pos:]
+	return docFmt, copies, sides, data[pos:]
 }
 
 func buildIPPResp(reqID uint32, status uint16, attrs map[string][]string, state int32) []byte {
@@ -2159,5 +2215,515 @@ func TestEndToEnd_Update_FailureAbortsSafely(t *testing.T) {
 				t.Fatalf("expected no restart marker on failed update")
 			}
 		})
+	}
+}
+
+func buildTestImagePNG(t *testing.T, w, h int, rect image.Rectangle) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	white := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	black := color.RGBA{R: 0, G: 0, B: 0, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if image.Pt(x, y).In(rect) {
+				img.SetRGBA(x, y, black)
+			} else {
+				img.SetRGBA(x, y, white)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func buildTestImageJPEG(t *testing.T, w, h int, rect image.Rectangle) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	white := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	black := color.RGBA{R: 0, G: 0, B: 0, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if image.Pt(x, y).In(rect) {
+				img.SetRGBA(x, y, black)
+			} else {
+				img.SetRGBA(x, y, white)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestEndToEnd_LowResPhotoWarning_AndModeTogglePreservesWarning(t *testing.T) {
+	const token = "photo-warn-token"
+	const allowedGroup int64 = -10066001
+	const warnSnippet = "⚠️ Sent as photo — barcode may blur. Resend as File for best quality."
+
+	smallThumb := buildTestImageJPEG(t, 160, 200, image.Rect(10, 10, 150, 190))
+	lowResPhoto := buildTestImageJPEG(t, 600, 800, image.Rect(40, 40, 560, 760))
+	zeroDimPhoto := buildTestImageJPEG(t, 500, 700, image.Rect(30, 30, 470, 670))
+
+	tg := newMockTelegram(token, "home_print_bot")
+	tg.files["photo-thumb"] = smallThumb
+	tg.files["photo-large"] = lowResPhoto
+	tg.files["photo-zerodim"] = zeroDimPhoto
+
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	cfg := writeConfigFiles(t, tgSrv.URL, ippSrv.URL+"/ipp/print", allowedGroup, token)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = app.Run(ctx, cfg, nil) }()
+
+	// 1. Compressed Telegram photo with /print caption (largest PhotoSize 600x800 < 1200/800).
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id": 10,
+			"from":       map[string]any{"id": 111},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"caption":    "/print",
+			"photo": []map[string]any{
+				{"file_id": "photo-thumb", "width": 160, "height": 200, "file_size": len(smallThumb)},
+				{"file_id": "photo-large", "width": 600, "height": 800, "file_size": len(lowResPhoto)},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 1
+	}, "low-res photo preview")
+
+	tg.mu.Lock()
+	reqIDs := append([]string(nil), tg.requestedIDs...)
+	p1 := tg.photos[0]
+	tg.mu.Unlock()
+
+	if len(reqIDs) != 1 || reqIDs[0] != "photo-large" {
+		t.Fatalf("expected largest PhotoSize photo-large to be downloaded, got %v", reqIDs)
+	}
+	if !strings.Contains(p1.Caption, warnSnippet) {
+		t.Fatalf("expected warning in preview caption, got %q", p1.Caption)
+	}
+
+	// Toggle between Full A4 and ¼ Label and confirm warning is preserved in both captions.
+	var toggleBtn inlineButton
+	if btn, ok := p1.findButton("¼ Label"); ok && !strings.Contains(btn.Text, "✓") {
+		toggleBtn = btn
+	} else if btn, ok := p1.findButton("Full A4"); ok && !strings.Contains(btn.Text, "✓") {
+		toggleBtn = btn
+	} else {
+		t.Fatalf("missing inactive mode button in %+v", p1.Buttons)
+	}
+
+	tg.pushUpdate(map[string]any{
+		"update_id": 2,
+		"callback_query": map[string]any{
+			"id":   "cb-toggle-1",
+			"from": map[string]any{"id": 111},
+			"data": toggleBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": p1.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.edited) == 1
+	}, "toggled preview media")
+
+	tg.mu.Lock()
+	ed1 := tg.edited[0]
+	tg.mu.Unlock()
+	if !strings.Contains(ed1.Caption, warnSnippet) {
+		t.Fatalf("expected warning preserved after toggle, got %q", ed1.Caption)
+	}
+
+	// 2. Reply /print to a compressed photo whose PhotoSize omitted width/height (0x0 -> decoded 500x700).
+	tg.pushUpdate(map[string]any{
+		"update_id": 3,
+		"message": map[string]any{
+			"message_id": 20,
+			"from":       map[string]any{"id": 222},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"text":       "/print",
+			"reply_to_message": map[string]any{
+				"message_id": 19,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+				"photo": []map[string]any{
+					{"file_id": "photo-zerodim", "width": 0, "height": 0, "file_size": len(zeroDimPhoto)},
+				},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 2
+	}, "second low-res photo preview")
+
+	tg.mu.Lock()
+	p2 := tg.photos[1]
+	tg.mu.Unlock()
+	if !strings.Contains(p2.Caption, warnSnippet) {
+		t.Fatalf("expected warning for zero-dim PhotoSize falling back to decoded dims, got %q", p2.Caption)
+	}
+}
+
+func TestEndToEnd_ImageFileUpload_NoWarning_AndOptionsHiddenInLabelMode(t *testing.T) {
+	const token = "file-img-token"
+	const allowedGroup int64 = -10066002
+	const warnSnippet = "⚠️ Sent as photo"
+
+	// Upload a 600x800 PNG as a Document File (must NOT emit compressed-photo warning).
+	fileImg := buildTestImagePNG(t, 600, 800, image.Rect(40, 40, 560, 760))
+	tg := newMockTelegram(token, "home_print_bot")
+	tg.files["doc-img"] = fileImg
+
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	cfg := writeConfigFiles(t, tgSrv.URL, ippSrv.URL+"/ipp/print", allowedGroup, token)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = app.Run(ctx, cfg, nil) }()
+
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id": 30,
+			"from":       map[string]any{"id": 111},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"caption":    "/print",
+			"document": map[string]any{
+				"file_id":   "doc-img",
+				"file_name": "scan.png",
+				"mime_type": "image/png",
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 1
+	}, "file image preview")
+
+	tg.mu.Lock()
+	photo := tg.photos[0]
+	tg.mu.Unlock()
+
+	if strings.Contains(photo.Caption, warnSnippet) {
+		t.Fatalf("File upload must NOT show compressed photo warning, got %q", photo.Caption)
+	}
+
+	// Switch to Full A4 if needed, set Copies=2 & Duplex=On, then switch to ¼ Label and print.
+	if btn, ok := photo.findButton("Full A4"); ok && !strings.Contains(btn.Text, "✓") {
+		tg.pushUpdate(map[string]any{
+			"update_id": 2,
+			"callback_query": map[string]any{
+				"id":   "cb-a4",
+				"from": map[string]any{"id": 111},
+				"data": btn.CallbackData,
+				"message": map[string]any{
+					"message_id": photo.MessageID,
+					"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+				},
+			},
+		})
+		waitUntil(t, func() bool {
+			tg.mu.Lock()
+			defer tg.mu.Unlock()
+			return len(tg.edited) == 1
+		}, "switch to Full A4")
+	}
+
+	// Switch to ¼ Label and verify Copies/Double-sided row is hidden.
+	var labelBtn inlineButton
+	tg.mu.Lock()
+	if len(tg.edited) > 0 {
+		labelBtn, _ = tg.edited[len(tg.edited)-1].findButton("¼ Label")
+	} else {
+		labelBtn, _ = photo.findButton("¼ Label")
+	}
+	tg.mu.Unlock()
+
+	tg.pushUpdate(map[string]any{
+		"update_id": 3,
+		"callback_query": map[string]any{
+			"id":   "cb-lbl",
+			"from": map[string]any{"id": 111},
+			"data": labelBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.edited) >= 1 && func() bool {
+			_, ok := tg.edited[len(tg.edited)-1].findButton("✓ ¼ Label")
+			return ok
+		}()
+	}, "switch to ¼ Label")
+
+	tg.mu.Lock()
+	lblEdit := tg.edited[len(tg.edited)-1]
+	tg.mu.Unlock()
+	if len(lblEdit.Buttons) != 2 {
+		t.Fatalf("expected 2 button rows in ¼ Label mode (options hidden), got %d: %+v", len(lblEdit.Buttons), lblEdit.Buttons)
+	}
+	if _, hasDuplex := lblEdit.findButton("Double-sided"); hasDuplex {
+		t.Fatalf("expected Double-sided button hidden in ¼ Label mode")
+	}
+	printBtn, ok := lblEdit.findButton("Print")
+	if !ok {
+		t.Fatalf("missing Print button in %+v", lblEdit.Buttons)
+	}
+
+	tg.pushUpdate(map[string]any{
+		"update_id": 4,
+		"callback_query": map[string]any{
+			"id":   "cb-print-lbl",
+			"from": map[string]any{"id": 111},
+			"data": printBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		printer.mu.Lock()
+		defer printer.mu.Unlock()
+		return len(printer.jobs) == 1
+	}, "label IPP print job")
+
+	printer.mu.Lock()
+	job0 := printer.jobs[0]
+	printer.mu.Unlock()
+	if job0.Copies != 1 || job0.Sides != "one-sided" {
+		t.Fatalf("¼ Label job options = (copies=%d, sides=%q), want (1, one-sided)", job0.Copies, job0.Sides)
+	}
+
+	// Also verify /print reply to an image Document (high-res, no warning).
+	highResImg := buildTestImageJPEG(t, 1600, 1200, image.Rect(100, 100, 1500, 1100))
+	tg.mu.Lock()
+	tg.files["reply-jpg"] = highResImg
+	tg.mu.Unlock()
+
+	tg.pushUpdate(map[string]any{
+		"update_id": 5,
+		"message": map[string]any{
+			"message_id": 35,
+			"from":       map[string]any{"id": 111},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"text":       "/print",
+			"reply_to_message": map[string]any{
+				"message_id": 34,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+				"document": map[string]any{
+					"file_id":   "reply-jpg",
+					"file_name": "receipt.jpg",
+					"mime_type": "image/jpeg",
+				},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 2
+	}, "reply image preview")
+
+	tg.mu.Lock()
+	replyPhoto := tg.photos[1]
+	tg.mu.Unlock()
+	if strings.Contains(replyPhoto.Caption, warnSnippet) {
+		t.Fatalf("reply File upload must NOT show warning, got %q", replyPhoto.Caption)
+	}
+}
+
+func TestEndToEnd_FullA4_CopiesAndDuplexOptions(t *testing.T) {
+	const token = "opts-token"
+	const allowedGroup int64 = -10066003
+
+	// 1600x900 landscape JPG file -> defaults to ModeA4, no warning.
+	jpgBytes := buildTestImageJPEG(t, 1600, 900, image.Rect(50, 50, 1550, 850))
+	tg := newMockTelegram(token, "home_print_bot")
+	tg.files["a4-jpg"] = jpgBytes
+
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	cfg := writeConfigFiles(t, tgSrv.URL, ippSrv.URL+"/ipp/print", allowedGroup, token)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = app.Run(ctx, cfg, nil) }()
+
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id": 40,
+			"from":       map[string]any{"id": 111},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"caption":    "/print",
+			"document": map[string]any{
+				"file_id":   "a4-jpg",
+				"file_name": "landscape.jpg",
+				"mime_type": "image/jpeg",
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 1
+	}, "Full A4 preview")
+
+	tg.mu.Lock()
+	photo := tg.photos[0]
+	tg.mu.Unlock()
+
+	if len(photo.Buttons) != 3 {
+		t.Fatalf("expected 3 button rows in Full A4 mode, got %d: %+v", len(photo.Buttons), photo.Buttons)
+	}
+	if _, ok := photo.findButton("✓ Full A4"); !ok {
+		t.Fatalf("expected [✓ Full A4], got %+v", photo.Buttons)
+	}
+	if _, ok := photo.findButton("✓ 1"); !ok {
+		t.Fatalf("expected default [✓ 1] copies button, got %+v", photo.Buttons)
+	}
+	copies2Btn, ok := photo.findButton("2")
+	if !ok {
+		t.Fatalf("expected [2] copies button, got %+v", photo.Buttons)
+	}
+	duplexBtn, ok := photo.findButton("Double-sided: Off")
+	if !ok {
+		t.Fatalf("expected [Double-sided: Off] button, got %+v", photo.Buttons)
+	}
+
+	// Tap Copies = 2 -> updates reply markup via editMessageReplyMarkup.
+	tg.pushUpdate(map[string]any{
+		"update_id": 2,
+		"callback_query": map[string]any{
+			"id":   "cb-copies-2",
+			"from": map[string]any{"id": 111},
+			"data": copies2Btn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.editedMarkups) == 1
+	}, "copies=2 reply markup edit")
+
+	tg.mu.Lock()
+	em1 := tg.editedMarkups[0]
+	editMediaCount := len(tg.edited)
+	tg.mu.Unlock()
+	if editMediaCount != 0 {
+		t.Fatalf("toggling copies should use editMessageReplyMarkup, not editMessageMedia (got %d)", editMediaCount)
+	}
+	if _, ok := em1.findButton("✓ 2"); !ok {
+		t.Fatalf("expected [✓ 2] after tapping 2, got %+v", em1.Buttons)
+	}
+
+	// Tap Double-sided: Off -> turns On.
+	tg.pushUpdate(map[string]any{
+		"update_id": 3,
+		"callback_query": map[string]any{
+			"id":   "cb-duplex-on",
+			"from": map[string]any{"id": 111},
+			"data": duplexBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.editedMarkups) == 2
+	}, "duplex=on reply markup edit")
+
+	tg.mu.Lock()
+	em2 := tg.editedMarkups[1]
+	tg.mu.Unlock()
+	if _, ok := em2.findButton("Double-sided: On"); !ok {
+		t.Fatalf("expected [Double-sided: On], got %+v", em2.Buttons)
+	}
+	printBtn, ok := em2.findButton("Print")
+	if !ok {
+		t.Fatalf("missing Print button in %+v", em2.Buttons)
+	}
+
+	// Tap Print -> IPP Print-Job must receive copies=2 and sides="two-sided-long-edge".
+	tg.pushUpdate(map[string]any{
+		"update_id": 4,
+		"callback_query": map[string]any{
+			"id":   "cb-print-a4",
+			"from": map[string]any{"id": 111},
+			"data": printBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		printer.mu.Lock()
+		printerJobs := len(printer.jobs)
+		printer.mu.Unlock()
+		tg.mu.Lock()
+		msgCount := len(tg.messages)
+		tg.mu.Unlock()
+		return printerJobs == 1 && msgCount == 1
+	}, "Full A4 IPP print job and confirmation")
+
+	printer.mu.Lock()
+	printedJob := printer.jobs[0]
+	printer.mu.Unlock()
+	if printedJob.Copies != 2 || printedJob.Sides != "two-sided-long-edge" {
+		t.Fatalf("Full A4 IPP options = (copies=%d, sides=%q), want (2, two-sided-long-edge)", printedJob.Copies, printedJob.Sides)
 	}
 }

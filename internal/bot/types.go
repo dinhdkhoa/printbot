@@ -22,15 +22,24 @@ type Document struct {
 	FileSize int64  `json:"file_size"`
 }
 
+// PhotoSize represents one size of a compressed Telegram photo.
+type PhotoSize struct {
+	FileID   string `json:"file_id"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	FileSize int64  `json:"file_size"`
+}
+
 // Message represents a Telegram message.
 type Message struct {
-	MessageID      int       `json:"message_id"`
-	From           *User     `json:"from"`
-	Chat           Chat      `json:"chat"`
-	Text           string    `json:"text"`
-	Caption        string    `json:"caption"`
-	Document       *Document `json:"document"`
-	ReplyToMessage *Message  `json:"reply_to_message"`
+	MessageID      int         `json:"message_id"`
+	From           *User       `json:"from"`
+	Chat           Chat        `json:"chat"`
+	Text           string      `json:"text"`
+	Caption        string      `json:"caption"`
+	Document       *Document   `json:"document"`
+	Photo          []PhotoSize `json:"photo"`
+	ReplyToMessage *Message    `json:"reply_to_message"`
 }
 
 // CallbackQuery represents an inline keyboard button press.
