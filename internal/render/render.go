@@ -38,6 +38,13 @@ type MonoPage struct {
 	Data         []byte
 }
 
+// GrayPage holds an 8-bit-per-pixel grayscale rasterized page (0=black, 255=white).
+type GrayPage struct {
+	Width  int
+	Height int
+	Data   []byte
+}
+
 // PreviewPNG renders the first page of pdfBytes as a PNG image using pdftoppm.
 func PreviewPNG(ctx context.Context, pdfBytes []byte) ([]byte, error) {
 	return RenderPagePNG(ctx, pdfBytes, 1, previewDPI)
@@ -189,35 +196,55 @@ func RenderPagePNG(ctx context.Context, pdfBytes []byte, page int, dpi int) ([]b
 
 // RasterizeMono600 renders every page of pdfBytes at 600 DPI monochrome using pdftoppm.
 func RasterizeMono600(ctx context.Context, pdfBytes []byte) ([]MonoPage, error) {
+	return RasterizeMono(ctx, pdfBytes, rasterDPI)
+}
+
+// RasterizeMono renders every page of pdfBytes at the given DPI monochrome using pdftoppm.
+func RasterizeMono(ctx context.Context, pdfBytes []byte, dpi int) ([]MonoPage, error) {
+	if dpi <= 0 {
+		dpi = rasterDPI
+	}
+	return rasterizePages(ctx, pdfBytes, "printbot-raster-*", "-mono", dpi, ".pbm", parsePBM)
+}
+
+// RasterizeGray renders every page of pdfBytes at the given DPI 8-bit grayscale using pdftoppm.
+func RasterizeGray(ctx context.Context, pdfBytes []byte, dpi int) ([]GrayPage, error) {
+	if dpi <= 0 {
+		dpi = rasterDPI
+	}
+	return rasterizePages(ctx, pdfBytes, "printbot-gray-*", "-gray", dpi, ".pgm", parsePGM)
+}
+
+func rasterizePages[T any](ctx context.Context, pdfBytes []byte, tmpPrefix, modeFlag string, dpi int, ext string, parse func([]byte) (T, error)) ([]T, error) {
 	if len(pdfBytes) == 0 {
 		return nil, errors.New("empty PDF input")
 	}
 
-	var pages []MonoPage
-	err := withTempPDF("printbot-raster-*", pdfBytes, func(tmpDir, inPath, outPrefix string) error {
-		if err := runPDFToPPM(ctx, "-mono", "-r", strconv.Itoa(rasterDPI), "-forcenum", inPath, outPrefix); err != nil {
+	var pages []T
+	err := withTempPDF(tmpPrefix, pdfBytes, func(tmpDir, inPath, outPrefix string) error {
+		if err := runPDFToPPM(ctx, modeFlag, "-r", strconv.Itoa(dpi), "-forcenum", inPath, outPrefix); err != nil {
 			return err
 		}
 
-		matches, err := filepath.Glob(filepath.Join(tmpDir, outputStem+"-*.pbm"))
+		matches, err := filepath.Glob(filepath.Join(tmpDir, outputStem+"-*"+ext))
 		if err != nil {
 			return fmt.Errorf("glob rendered pages: %w", err)
 		}
 		if len(matches) == 0 {
-			return errors.New("pdftoppm produced no PBM pages")
+			return fmt.Errorf("pdftoppm produced no %s pages", ext)
 		}
 
-		sortByPageNumber(matches, ".pbm")
+		sortByPageNumber(matches, ext)
 
-		pages = make([]MonoPage, 0, len(matches))
-		for _, pbmPath := range matches {
-			raw, err := os.ReadFile(pbmPath)
+		pages = make([]T, 0, len(matches))
+		for _, path := range matches {
+			raw, err := os.ReadFile(path)
 			if err != nil {
-				return fmt.Errorf("read %s: %w", filepath.Base(pbmPath), err)
+				return fmt.Errorf("read %s: %w", filepath.Base(path), err)
 			}
-			page, err := parsePBM(raw)
+			page, err := parse(raw)
 			if err != nil {
-				return fmt.Errorf("parse %s: %w", filepath.Base(pbmPath), err)
+				return fmt.Errorf("parse %s: %w", filepath.Base(path), err)
 			}
 			pages = append(pages, page)
 		}
@@ -260,7 +287,7 @@ func pageNumFromPath(p, ext string) int {
 	return n
 }
 
-func parsePBM(data []byte) (MonoPage, error) {
+func parseNetpbmHeader(data []byte, wantMagic string, hasMaxVal bool) (width, height, maxVal, payloadOffset int, err error) {
 	pos := 0
 	readToken := func() (string, error) {
 		for pos < len(data) {
@@ -278,7 +305,7 @@ func parsePBM(data []byte) (MonoPage, error) {
 			break
 		}
 		if pos >= len(data) {
-			return "", errors.New("unexpected EOF in PBM header")
+			return "", errors.New("unexpected EOF in Netpbm header")
 		}
 		start := pos
 		for pos < len(data) && !isNetpbmSpace(data[pos]) && data[pos] != '#' {
@@ -289,35 +316,51 @@ func parsePBM(data []byte) (MonoPage, error) {
 
 	magic, err := readToken()
 	if err != nil {
-		return MonoPage{}, err
+		return 0, 0, 0, 0, err
 	}
-	if magic != "P4" {
-		return MonoPage{}, fmt.Errorf("unsupported PBM magic %q", magic)
+	if magic != wantMagic {
+		return 0, 0, 0, 0, fmt.Errorf("unsupported Netpbm magic %q", magic)
 	}
 
 	wStr, err := readToken()
 	if err != nil {
-		return MonoPage{}, err
+		return 0, 0, 0, 0, err
 	}
 	hStr, err := readToken()
 	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	width, err = strconv.Atoi(wStr)
+	if err != nil || width <= 0 {
+		return 0, 0, 0, 0, fmt.Errorf("invalid Netpbm width %q", wStr)
+	}
+	height, err = strconv.Atoi(hStr)
+	if err != nil || height <= 0 {
+		return 0, 0, 0, 0, fmt.Errorf("invalid Netpbm height %q", hStr)
+	}
+
+	if hasMaxVal {
+		mStr, err := readToken()
+		if err != nil {
+			return 0, 0, 0, 0, err
+		}
+		maxVal, err = strconv.Atoi(mStr)
+		if err != nil || maxVal <= 0 || maxVal > 65535 {
+			return 0, 0, 0, 0, fmt.Errorf("invalid Netpbm maxval %q", mStr)
+		}
+	}
+
+	if pos >= len(data) || !isNetpbmSpace(data[pos]) {
+		return 0, 0, 0, 0, errors.New("missing whitespace before Netpbm raster payload")
+	}
+	return width, height, maxVal, pos + 1, nil
+}
+
+func parsePBM(data []byte) (MonoPage, error) {
+	width, height, _, pos, err := parseNetpbmHeader(data, "P4", false)
+	if err != nil {
 		return MonoPage{}, err
 	}
-
-	width, err := strconv.Atoi(wStr)
-	if err != nil || width <= 0 {
-		return MonoPage{}, fmt.Errorf("invalid PBM width %q", wStr)
-	}
-	height, err := strconv.Atoi(hStr)
-	if err != nil || height <= 0 {
-		return MonoPage{}, fmt.Errorf("invalid PBM height %q", hStr)
-	}
-
-	// Netpbm P4 specifies a single whitespace character immediately after height.
-	if pos >= len(data) || !isNetpbmSpace(data[pos]) {
-		return MonoPage{}, errors.New("missing whitespace before PBM raster payload")
-	}
-	pos++
 
 	bytesPerLine := (width + 7) / 8
 	expectedLen := bytesPerLine * height
@@ -333,6 +376,36 @@ func parsePBM(data []byte) (MonoPage, error) {
 		Height:       height,
 		BytesPerLine: bytesPerLine,
 		Data:         out,
+	}, nil
+}
+
+func parsePGM(data []byte) (GrayPage, error) {
+	width, height, maxVal, pos, err := parseNetpbmHeader(data, "P5", true)
+	if err != nil {
+		return GrayPage{}, err
+	}
+	if maxVal > 255 {
+		return GrayPage{}, fmt.Errorf("unsupported 16-bit PGM maxval %d", maxVal)
+	}
+
+	expectedLen := width * height
+	payload := data[pos:]
+	if len(payload) < expectedLen {
+		return GrayPage{}, fmt.Errorf("truncated PGM payload: got %d bytes, want %d", len(payload), expectedLen)
+	}
+
+	out := make([]byte, expectedLen)
+	if maxVal == 255 {
+		copy(out, payload[:expectedLen])
+	} else {
+		for i, b := range payload[:expectedLen] {
+			out[i] = byte(int(b) * 255 / maxVal)
+		}
+	}
+	return GrayPage{
+		Width:  width,
+		Height: height,
+		Data:   out,
 	}, nil
 }
 

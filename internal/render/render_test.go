@@ -169,6 +169,38 @@ func TestPreviewAllPagesPNG(t *testing.T) {
 	}
 }
 
+func TestRasterizeGray600(t *testing.T) {
+	pdf := buildTestPDF(1)
+	pages, err := render.RasterizeGray(context.Background(), pdf, 600)
+	if err != nil {
+		t.Fatalf("RasterizeGray() error: %v", err)
+	}
+	if len(pages) != 1 {
+		t.Fatalf("len(pages) = %d, want 1", len(pages))
+	}
+	p := pages[0]
+	if p.Width < 4000 || p.Height < 6000 {
+		t.Errorf("dimensions = %dx%d, want ~4958x7017", p.Width, p.Height)
+	}
+	if len(p.Data) != p.Width*p.Height {
+		t.Fatalf("len(Data) = %d, want %d", len(p.Data), p.Width*p.Height)
+	}
+	var hasDark, hasWhite bool
+	for _, px := range p.Data {
+		if px < 32 {
+			hasDark = true
+		} else if px == 255 {
+			hasWhite = true
+		}
+		if hasDark && hasWhite {
+			break
+		}
+	}
+	if !hasDark || !hasWhite {
+		t.Fatalf("expected both dark ink and white background in PGM gray raster (hasDark=%v hasWhite=%v)", hasDark, hasWhite)
+	}
+}
+
 func hasDarkInk(img image.Image, r image.Rectangle) bool {
 	b := r.Intersect(img.Bounds())
 	for y := b.Min.Y; y < b.Max.Y; y++ {

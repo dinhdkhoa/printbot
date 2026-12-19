@@ -27,6 +27,7 @@ const (
 	tagInteger         uint8 = 0x21
 	tagBoolean         uint8 = 0x22
 	tagEnum            uint8 = 0x23
+	tagResolution      uint8 = 0x32
 	tagTextWithLang    uint8 = 0x35
 	tagNameWithLang    uint8 = 0x36
 	tagTextWithoutLang uint8 = 0x41
@@ -110,6 +111,8 @@ type PrinterAttributes struct {
 	State                    int
 	StateReasons             []string
 	DocumentFormatsSupported []string
+	PWGRasterTypes           []string
+	PWGRasterResolutions     []int
 }
 
 // StateString returns a human-readable printer state label.
@@ -130,6 +133,16 @@ func (a PrinterAttributes) StateString() string {
 func (a PrinterAttributes) SupportsFormat(mimeType string) bool {
 	for _, f := range a.DocumentFormatsSupported {
 		if strings.EqualFold(strings.TrimSpace(f), mimeType) {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportsPWGType reports whether the printer advertises kind in pwg-raster-document-type-supported.
+func (a PrinterAttributes) SupportsPWGType(kind string) bool {
+	for _, t := range a.PWGRasterTypes {
+		if strings.EqualFold(strings.TrimSpace(t), kind) {
 			return true
 		}
 	}
@@ -236,6 +249,8 @@ func (c *Client) GetPrinterAttributes(ctx context.Context) (PrinterAttributes, e
 		"printer-state",
 		"printer-state-reasons",
 		"document-format-supported",
+		"pwg-raster-document-type-supported",
+		"pwg-raster-document-resolution-supported",
 	})
 	frame.WriteByte(tagEndOfAttributes)
 
@@ -253,6 +268,8 @@ func (c *Client) GetPrinterAttributes(ctx context.Context) (PrinterAttributes, e
 	}
 	attrs.StateReasons = resp.strings("printer-state-reasons")
 	attrs.DocumentFormatsSupported = resp.strings("document-format-supported")
+	attrs.PWGRasterTypes = resp.strings("pwg-raster-document-type-supported")
+	attrs.PWGRasterResolutions = resp.resolutionsDPI("pwg-raster-document-resolution-supported")
 	return attrs, nil
 }
 
@@ -378,17 +395,77 @@ func selectAndPreparePayload(ctx context.Context, attrs PrinterAttributes, pdfBy
 		if *cachedFmt == "image/pwg-raster" && len(*cachedPayload) > 0 {
 			return *cachedFmt, *cachedPayload, nil
 		}
-		pages, err := render.RasterizeMono600(ctx, pdfBytes)
-		if err != nil {
-			return "", nil, fmt.Errorf("rasterize PDF for PWG raster: %w", err)
+		dpi := pickPWGRasterDPI(attrs.PWGRasterResolutions)
+		var encoded []byte
+		switch pickPWGRasterType(attrs.PWGRasterTypes) {
+		case "black_1":
+			pages, err := render.RasterizeMono(ctx, pdfBytes, dpi)
+			if err != nil {
+				return "", nil, fmt.Errorf("rasterize mono PDF for PWG raster: %w", err)
+			}
+			encoded = EncodePWGRasterMono(pages, dpi)
+		case "srgb_8":
+			pages, err := render.RasterizeGray(ctx, pdfBytes, dpi)
+			if err != nil {
+				return "", nil, fmt.Errorf("rasterize gray PDF for PWG raster: %w", err)
+			}
+			encoded = EncodePWGRasterSRGB(pages, dpi)
+		default: // "sgray_8"
+			pages, err := render.RasterizeGray(ctx, pdfBytes, dpi)
+			if err != nil {
+				return "", nil, fmt.Errorf("rasterize gray PDF for PWG raster: %w", err)
+			}
+			encoded = EncodePWGRasterGray(pages, dpi)
 		}
-		encoded := EncodePWGRaster(pages)
 		*cachedFmt = "image/pwg-raster"
 		*cachedPayload = encoded
 		return *cachedFmt, *cachedPayload, nil
 	default:
 		return "", nil, fmt.Errorf("printer supports neither application/pdf nor image/pwg-raster (supported: %v)", attrs.DocumentFormatsSupported)
 	}
+}
+
+func pickPWGRasterType(supported []string) string {
+	if len(supported) == 0 {
+		return "sgray_8"
+	}
+	has := func(want string) bool {
+		for _, t := range supported {
+			if strings.EqualFold(strings.TrimSpace(t), want) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case has("sgray_8"):
+		return "sgray_8"
+	case has("black_1"):
+		return "black_1"
+	case has("srgb_8"):
+		return "srgb_8"
+	default:
+		return "sgray_8"
+	}
+}
+
+func pickPWGRasterDPI(supported []int) int {
+	if len(supported) == 0 {
+		return pwgDefaultDPI
+	}
+	best := 0
+	for _, r := range supported {
+		if r == pwgDefaultDPI {
+			return pwgDefaultDPI
+		}
+		if r > best {
+			best = r
+		}
+	}
+	if best > 0 {
+		return best
+	}
+	return pwgDefaultDPI
 }
 
 func isRetryable(err error) bool {
@@ -640,6 +717,32 @@ func (r ippResponse) firstInt(name string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func (r ippResponse) resolutionsDPI(name string) []int {
+	vals := r.attrs[name]
+	if len(vals) == 0 {
+		return nil
+	}
+	var out []int
+	for _, v := range vals {
+		if v.tag != tagResolution || len(v.raw) != 9 {
+			continue
+		}
+		xres := int(int32(binary.BigEndian.Uint32(v.raw[0:4])))
+		yres := int(int32(binary.BigEndian.Uint32(v.raw[4:8])))
+		units := v.raw[8]
+		if xres <= 0 || xres != yres {
+			continue
+		}
+		switch units {
+		case 3: // dots per inch
+			out = append(out, xres)
+		case 4: // dots per cm -> convert to dpi
+			out = append(out, int(float64(xres)*2.54+0.5))
+		}
+	}
+	return out
 }
 
 func decodeWithLang(raw []byte) string {

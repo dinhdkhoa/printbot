@@ -93,9 +93,10 @@ func testIPPResponse(reqID uint32, statusCode uint16, attrs map[string][]string,
 
 		for name, vals := range attrs {
 			tag := byte(0x49)
-			if name == "printer-state-reasons" {
+			switch name {
+			case "printer-state-reasons", "pwg-raster-document-type-supported":
 				tag = 0x44
-			} else if name == "printer-name" || name == "status-message" {
+			case "printer-name", "status-message":
 				tag = 0x42
 			}
 			for i, v := range vals {
@@ -188,7 +189,7 @@ func parseIPPRequest(data []byte) parsedIPPReq {
 	}
 }
 
-func decodePWGRasterPage(t *testing.T, stream []byte) (width, height, bpl int, pixels []byte) {
+func decodePWGRasterPage(t *testing.T, stream []byte) (width, height, bpp, colorSpace, bpl int, pixels []byte) {
 	t.Helper()
 	if len(stream) < 4+1796 || string(stream[:4]) != "RaS2" {
 		t.Fatalf("missing RaS2 header")
@@ -197,11 +198,8 @@ func decodePWGRasterPage(t *testing.T, stream []byte) (width, height, bpl int, p
 	width = int(binary.BigEndian.Uint32(hdr[372:376]))
 	height = int(binary.BigEndian.Uint32(hdr[376:380]))
 	bpl = int(binary.BigEndian.Uint32(hdr[392:396]))
-	bitsPerPixel := int(binary.BigEndian.Uint32(hdr[388:392]))
-	colorSpace := int(binary.BigEndian.Uint32(hdr[400:404]))
-	if bitsPerPixel != 1 || colorSpace != 3 {
-		t.Fatalf("unexpected bpp=%d colorspace=%d", bitsPerPixel, colorSpace)
-	}
+	bpp = int(binary.BigEndian.Uint32(hdr[388:392]))
+	colorSpace = int(binary.BigEndian.Uint32(hdr[400:404]))
 
 	pos := 4 + 1796
 	pixels = make([]byte, 0, bpl*height)
@@ -237,7 +235,7 @@ func decodePWGRasterPage(t *testing.T, stream []byte) (width, height, bpl int, p
 	if rowsDecoded != height {
 		t.Fatalf("decoded %d rows, want %d", rowsDecoded, height)
 	}
-	return width, height, bpl, pixels
+	return width, height, bpp, colorSpace, bpl, pixels
 }
 
 func TestGetPrinterAttributesAndPDFPrintJob(t *testing.T) {
@@ -298,49 +296,102 @@ func TestGetPrinterAttributesAndPDFPrintJob(t *testing.T) {
 }
 
 func TestPrintJobFallsBackToPWGRaster600DPI(t *testing.T) {
-	var captured parsedIPPReq
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		req := parseIPPRequest(body)
-		w.Header().Set("Content-Type", "application/ipp")
-		switch req.OpID {
-		case 0x000B:
-			_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, map[string][]string{
-				"printer-name":              {"Brother HL-L2360DW"},
-				"printer-state-reasons":     {"none"},
-				"document-format-supported": {"image/pwg-raster", "application/octet-stream"},
-			}, 3))
-		case 0x0002:
-			captured = req
-			_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, nil, 0))
+	t.Run("Brother sgray_8 + srgb_8", func(t *testing.T) {
+		var captured parsedIPPReq
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			req := parseIPPRequest(body)
+			w.Header().Set("Content-Type", "application/ipp")
+			switch req.OpID {
+			case 0x000B:
+				_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, map[string][]string{
+					"printer-name":                       {"BRWAC50DE353173"},
+					"printer-state-reasons":              {"none"},
+					"document-format-supported":          {"application/octet-stream", "image/urf", "image/pwg-raster"},
+					"pwg-raster-document-type-supported": {"srgb_8", "sgray_8"},
+				}, 3))
+			case 0x0002:
+				captured = req
+				_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, nil, 0))
+			}
+		}))
+		defer srv.Close()
+
+		client, err := ipp.NewClient(srv.URL+"/ipp/print", srv.Client())
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
 		}
-	}))
-	defer srv.Close()
 
-	client, err := ipp.NewClient(srv.URL+"/ipp/print", srv.Client())
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
+		pdf := minimalPDF()
+		if _, err := client.PrintJob(context.Background(), "label.pdf", pdf); err != nil {
+			t.Fatalf("PrintJob: %v", err)
+		}
+		if captured.DocFmt != "image/pwg-raster" {
+			t.Fatalf("DocFmt = %q, want image/pwg-raster", captured.DocFmt)
+		}
 
-	pdf := minimalPDF()
-	if _, err := client.PrintJob(context.Background(), "label.pdf", pdf); err != nil {
-		t.Fatalf("PrintJob: %v", err)
-	}
-	if captured.DocFmt != "image/pwg-raster" {
-		t.Fatalf("DocFmt = %q, want image/pwg-raster", captured.DocFmt)
-	}
+		expectedPages, err := render.RasterizeGray(context.Background(), pdf, 600)
+		if err != nil {
+			t.Fatalf("RasterizeGray: %v", err)
+		}
+		w, h, bpp, cs, bpl, pixels := decodePWGRasterPage(t, captured.Payload)
+		if bpp != 8 || cs != 18 {
+			t.Fatalf("got bpp=%d colorSpace=%d, want bpp=8 colorSpace=18 (sgray_8)", bpp, cs)
+		}
+		if w != expectedPages[0].Width || h != expectedPages[0].Height || bpl != expectedPages[0].Width {
+			t.Fatalf("decoded dims %dx%d (bpl=%d), want %dx%d (bpl=%d)", w, h, bpl, expectedPages[0].Width, expectedPages[0].Height, expectedPages[0].Width)
+		}
+		if !bytes.Equal(pixels, expectedPages[0].Data) {
+			t.Fatalf("decoded PWG sgray_8 raster pixels do not match pdftoppm gray output")
+		}
+	})
 
-	expectedPages, err := render.RasterizeMono600(context.Background(), pdf)
-	if err != nil {
-		t.Fatalf("RasterizeMono600: %v", err)
-	}
-	w, h, bpl, pixels := decodePWGRasterPage(t, captured.Payload)
-	if w != expectedPages[0].Width || h != expectedPages[0].Height || bpl != expectedPages[0].BytesPerLine {
-		t.Fatalf("decoded dims %dx%d (bpl=%d), want %dx%d (bpl=%d)", w, h, bpl, expectedPages[0].Width, expectedPages[0].Height, expectedPages[0].BytesPerLine)
-	}
-	if !bytes.Equal(pixels, expectedPages[0].Data) {
-		t.Fatalf("decoded PWG raster pixels do not match pdftoppm mono output")
-	}
+	t.Run("black_1 only fallback", func(t *testing.T) {
+		var captured parsedIPPReq
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			req := parseIPPRequest(body)
+			w.Header().Set("Content-Type", "application/ipp")
+			switch req.OpID {
+			case 0x000B:
+				_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, map[string][]string{
+					"printer-name":                       {"LegacyPWG"},
+					"printer-state-reasons":              {"none"},
+					"document-format-supported":          {"image/pwg-raster"},
+					"pwg-raster-document-type-supported": {"black_1"},
+				}, 3))
+			case 0x0002:
+				captured = req
+				_, _ = w.Write(testIPPResponse(req.ReqID, 0x0000, nil, 0))
+			}
+		}))
+		defer srv.Close()
+
+		client, err := ipp.NewClient(srv.URL+"/ipp/print", srv.Client())
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		pdf := minimalPDF()
+		if _, err := client.PrintJob(context.Background(), "label.pdf", pdf); err != nil {
+			t.Fatalf("PrintJob: %v", err)
+		}
+
+		expectedPages, err := render.RasterizeMono600(context.Background(), pdf)
+		if err != nil {
+			t.Fatalf("RasterizeMono600: %v", err)
+		}
+		w, h, bpp, cs, bpl, pixels := decodePWGRasterPage(t, captured.Payload)
+		if bpp != 1 || cs != 3 {
+			t.Fatalf("got bpp=%d colorSpace=%d, want bpp=1 colorSpace=3 (black_1)", bpp, cs)
+		}
+		if w != expectedPages[0].Width || h != expectedPages[0].Height || bpl != expectedPages[0].BytesPerLine {
+			t.Fatalf("decoded dims %dx%d (bpl=%d), want %dx%d (bpl=%d)", w, h, bpl, expectedPages[0].Width, expectedPages[0].Height, expectedPages[0].BytesPerLine)
+		}
+		if !bytes.Equal(pixels, expectedPages[0].Data) {
+			t.Fatalf("decoded PWG black_1 raster pixels do not match pdftoppm mono output")
+		}
+	})
 }
 
 func TestIPPErrorStatusReturnsError(t *testing.T) {
