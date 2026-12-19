@@ -781,12 +781,12 @@ func (d *Dispatcher) handlePrintCallback(ctx context.Context, cq *CallbackQuery,
 	}
 
 	_ = d.jobs.MarkPrinted(j.ID)
-	if err := d.client.AnswerCallbackQuery(ctx, cq.ID, "Printed!", false); err != nil {
+	if err := d.client.AnswerCallbackQuery(ctx, cq.ID, "Sent to printer!", false); err != nil {
 		d.logger.Printf("answerCallbackQuery error: %v", err)
 	}
-	msg := "✅ Printed"
+	msg := "✅ Sent to printer"
 	if res.TonerLow {
-		msg = "✅ Printed (⚠️ toner low)"
+		msg = "✅ Sent to printer (⚠️ toner low)"
 	}
 	_, err = d.client.SendMessage(ctx, j.ChatID, j.PreviewMsgID, msg, nil)
 	return err

@@ -763,8 +763,8 @@ func TestEndToEnd_PrintCaption_PDFPrinter_AndFiltering(t *testing.T) {
 	}
 
 	tg.mu.Lock()
-	if tg.messages[0].Text != "✅ Printed" {
-		t.Errorf("reply text = %q, want ✅ Printed", tg.messages[0].Text)
+	if tg.messages[0].Text != "✅ Sent to printer" {
+		t.Errorf("reply text = %q, want ✅ Sent to printer", tg.messages[0].Text)
 	}
 	if tg.callbacks[0].CallbackQueryID != "cb-1" {
 		t.Errorf("callback answer ID = %q, want cb-1", tg.callbacks[0].CallbackQueryID)
@@ -866,8 +866,8 @@ func TestEndToEnd_PrintReply_PWGRasterPrinter(t *testing.T) {
 	}
 
 	tg.mu.Lock()
-	if tg.messages[0].Text != "✅ Printed" {
-		t.Errorf("reply text = %q, want ✅ Printed", tg.messages[0].Text)
+	if tg.messages[0].Text != "✅ Sent to printer" {
+		t.Errorf("reply text = %q, want ✅ Sent to printer", tg.messages[0].Text)
 	}
 	tg.mu.Unlock()
 }
@@ -1320,8 +1320,8 @@ func TestEndToEnd_TransientPrinterSleepRecovery(t *testing.T) {
 	tg.mu.Lock()
 	msg := tg.messages[0]
 	tg.mu.Unlock()
-	if msg.Text != "✅ Printed" {
-		t.Fatalf("got message %q, want ✅ Printed", msg.Text)
+	if msg.Text != "✅ Sent to printer" {
+		t.Fatalf("got message %q, want ✅ Sent to printer", msg.Text)
 	}
 	if clock.Slept() == 0 {
 		t.Fatalf("expected retry backoff sleeps during transient printer wake-up")
@@ -1460,8 +1460,8 @@ func TestEndToEnd_PaperOut_RetryButton_And_TonerLow(t *testing.T) {
 	tg.mu.Lock()
 	okMsg := tg.messages[1]
 	tg.mu.Unlock()
-	if okMsg.Text != "✅ Printed (⚠️ toner low)" {
-		t.Fatalf("got confirmation %q, want %q", okMsg.Text, "✅ Printed (⚠️ toner low)")
+	if okMsg.Text != "✅ Sent to printer (⚠️ toner low)" {
+		t.Fatalf("got confirmation %q, want %q", okMsg.Text, "✅ Sent to printer (⚠️ toner low)")
 	}
 
 	// Tapping Retry again after already printed must NOT print a second time.
