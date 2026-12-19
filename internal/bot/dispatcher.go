@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,11 +19,16 @@ import (
 )
 
 const (
-	pollTimeoutSec    = 30
-	printCallbackPfx  = "print:"
-	modeCallbackPfx   = "mode:"
-	retryCallbackPfx  = "retry:"
-	updateCallbackPfx = "update:"
+	pollTimeoutSec     = 30
+	printCallbackPfx   = "print:"
+	modeCallbackPfx    = "mode:"
+	copiesCallbackPfx  = "copies:"
+	duplexCallbackPfx  = "duplex:"
+	retryCallbackPfx   = "retry:"
+	updateCallbackPfx  = "update:"
+	lowResPhotoWarning = "⚠️ Sent as photo — barcode may blur. Resend as File for best quality."
+	minBarcodeLongPx   = 1200
+	minBarcodeShortPx  = 800
 )
 
 const helpGuideText = `🖨 printbot — Help
@@ -42,7 +49,7 @@ Admin commands:
 
 // Printer submits PDF jobs to an IPP printer.
 type Printer interface {
-	PrintJob(ctx context.Context, jobName string, pdfBytes []byte) (ipp.PrintResult, error)
+	PrintJobWithOptions(ctx context.Context, jobName string, pdfBytes []byte, opts ipp.PrintOptions) (ipp.PrintResult, error)
 }
 
 // Dispatcher handles Telegram long polling and routes allowed-group commands and callbacks.
@@ -203,30 +210,64 @@ func (d *Dispatcher) handleMessage(ctx context.Context, msg *Message) error {
 		return d.handleUpdateCommand(ctx, msg)
 	}
 
-	doc, ok := extractPrintPDF(msg, d.botUsername)
+	input, ok := extractPrintInput(msg, d.botUsername)
 	if !ok {
 		return nil
 	}
 
-	fileMeta, err := d.client.GetFile(ctx, doc.FileID)
+	fileMeta, err := d.client.GetFile(ctx, input.fileID)
 	if err != nil {
 		return fmt.Errorf("getFile: %w", err)
 	}
-	pdfBytes, err := d.client.DownloadFile(ctx, fileMeta.FilePath)
+	rawBytes, err := d.client.DownloadFile(ctx, fileMeta.FilePath)
 	if err != nil {
-		return fmt.Errorf("download PDF: %w", err)
+		return fmt.Errorf("download media: %w", err)
 	}
 
+	var userID int64
+	if msg.From != nil {
+		userID = msg.From.ID
+	}
+
+	var (
+		params     job.CreateParams
+		previewPNG []byte
+	)
+	if input.isImage {
+		params, previewPNG, err = d.prepareImageJob(ctx, msg.Chat.ID, userID, msg.MessageID, input, rawBytes)
+	} else {
+		params, previewPNG, err = d.preparePDFJob(ctx, msg.Chat.ID, userID, msg.MessageID, input.fileName, rawBytes)
+	}
+	if err != nil {
+		return err
+	}
+
+	pending, err := d.jobs.CreateWithParams(params)
+	if err != nil {
+		return fmt.Errorf("create pending job: %w", err)
+	}
+
+	markup := buildJobMarkup(pending)
+	caption := captionForJob(pending)
+	sent, err := d.client.SendPhoto(ctx, msg.Chat.ID, msg.MessageID, previewPNG, "preview.png", caption, markup)
+	if err != nil {
+		return fmt.Errorf("send preview photo: %w", err)
+	}
+	d.jobs.SetPreviewMsgID(pending.ID, sent.MessageID)
+	return nil
+}
+
+func (d *Dispatcher) preparePDFJob(ctx context.Context, chatID, userID int64, replyMsgID int, fileName string, pdfBytes []byte) (job.CreateParams, []byte, error) {
 	page1PNG, err := render.PreviewPNG(ctx, pdfBytes)
 	if err != nil {
-		_, _ = d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, fmt.Sprintf("❌ Failed to render PDF preview: %v", err), nil)
-		return fmt.Errorf("render preview: %w", err)
+		_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to render PDF preview: %v", err), nil)
+		return job.CreateParams{}, nil, fmt.Errorf("render preview: %w", err)
 	}
 
 	mode, err := layout.GuessModeWithPNG(pdfBytes, page1PNG)
 	if err != nil {
-		_, _ = d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, fmt.Sprintf("❌ Failed to inspect PDF: %v", err), nil)
-		return fmt.Errorf("guess mode: %w", err)
+		_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to inspect PDF: %v", err), nil)
+		return job.CreateParams{}, nil, fmt.Errorf("guess mode: %w", err)
 	}
 
 	previewPNG := page1PNG
@@ -234,38 +275,76 @@ func (d *Dispatcher) handleMessage(ctx context.Context, msg *Message) error {
 	if mode == job.ModeLabel {
 		labelPDF, err = layout.LayoutQuarterLabelWithPNG(ctx, pdfBytes, page1PNG)
 		if err != nil {
-			_, _ = d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, fmt.Sprintf("❌ Failed to lay out label: %v", err), nil)
-			return fmt.Errorf("layout label: %w", err)
+			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to lay out label: %v", err), nil)
+			return job.CreateParams{}, nil, fmt.Errorf("layout label: %w", err)
 		}
 		previewPNG, err = render.PreviewPNG(ctx, labelPDF)
 		if err != nil {
-			_, _ = d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, fmt.Sprintf("❌ Failed to render PDF preview: %v", err), nil)
-			return fmt.Errorf("render label preview: %w", err)
+			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to render PDF preview: %v", err), nil)
+			return job.CreateParams{}, nil, fmt.Errorf("render label preview: %w", err)
 		}
 	}
 
-	var userID int64
-	if msg.From != nil {
-		userID = msg.From.ID
-	}
-	fileName := doc.FileName
-	if fileName == "" {
-		fileName = "document.pdf"
+	return job.CreateParams{
+		ChatID:        chatID,
+		UserID:        userID,
+		FileName:      fileName,
+		Mode:          mode,
+		RawPDFBytes:   pdfBytes,
+		LabelPDFBytes: labelPDF,
+	}, previewPNG, nil
+}
+
+func (d *Dispatcher) prepareImageJob(ctx context.Context, chatID, userID int64, replyMsgID int, input printInput, imgBytes []byte) (job.CreateParams, []byte, error) {
+	norm, err := layout.DecodeImage(imgBytes)
+	if err != nil {
+		_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to decode image: %v", err), nil)
+		return job.CreateParams{}, nil, fmt.Errorf("decode image: %w", err)
 	}
 
-	pending, err := d.jobs.CreateWithMode(msg.Chat.ID, userID, fileName, mode, pdfBytes, labelPDF)
+	a4PDF, err := norm.ToA4PDF()
 	if err != nil {
-		return fmt.Errorf("create pending job: %w", err)
+		_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to prepare image: %v", err), nil)
+		return job.CreateParams{}, nil, fmt.Errorf("image to A4 PDF: %w", err)
 	}
 
-	markup := buildJobMarkup(pending.ID, mode)
-	caption := captionForMode(fileName, mode)
-	sent, err := d.client.SendPhoto(ctx, msg.Chat.ID, msg.MessageID, previewPNG, "preview.png", caption, markup)
-	if err != nil {
-		return fmt.Errorf("send preview photo: %w", err)
+	mode := norm.GuessMode()
+	var (
+		labelPDF   []byte
+		previewPDF = a4PDF
+	)
+	if mode == job.ModeLabel {
+		lbl, err := norm.PrepareForLabel()
+		if err != nil {
+			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to lay out label: %v", err), nil)
+			return job.CreateParams{}, nil, fmt.Errorf("prepare image label: %w", err)
+		}
+		labelPDF, err = layout.BuildLabelSheets([]layout.PreparedLabel{lbl})
+		if err != nil {
+			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to lay out label: %v", err), nil)
+			return job.CreateParams{}, nil, fmt.Errorf("layout image label: %w", err)
+		}
+		previewPDF = labelPDF
 	}
-	d.jobs.SetPreviewMsgID(pending.ID, sent.MessageID)
-	return nil
+
+	previewPNG, err := render.PreviewPNG(ctx, previewPDF)
+	if err != nil {
+		_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to render preview: %v", err), nil)
+		return job.CreateParams{}, nil, fmt.Errorf("render image preview: %w", err)
+	}
+
+	lowRes := input.isCompressedPhoto && isLowResPhoto(input.photoWidth, input.photoHeight, norm.Width, norm.Height)
+
+	return job.CreateParams{
+		ChatID:           chatID,
+		UserID:           userID,
+		FileName:         input.fileName,
+		Mode:             mode,
+		LowResPhoto:      lowRes,
+		SourceImageBytes: imgBytes,
+		RawPDFBytes:      a4PDF,
+		LabelPDFBytes:    labelPDF,
+	}, previewPNG, nil
 }
 
 func (d *Dispatcher) handleUpdateCommand(ctx context.Context, msg *Message) error {
@@ -334,6 +413,10 @@ func (d *Dispatcher) handleCallback(ctx context.Context, cq *CallbackQuery) erro
 		return d.handlePrintCallback(ctx, cq, strings.TrimPrefix(cq.Data, retryCallbackPfx))
 	case strings.HasPrefix(cq.Data, modeCallbackPfx):
 		return d.handleModeCallback(ctx, cq, strings.TrimPrefix(cq.Data, modeCallbackPfx))
+	case strings.HasPrefix(cq.Data, copiesCallbackPfx):
+		return d.handleCopiesCallback(ctx, cq, strings.TrimPrefix(cq.Data, copiesCallbackPfx))
+	case strings.HasPrefix(cq.Data, duplexCallbackPfx):
+		return d.handleDuplexCallback(ctx, cq, strings.TrimPrefix(cq.Data, duplexCallbackPfx))
 	case strings.HasPrefix(cq.Data, updateCallbackPfx):
 		return d.handleUpdateCallback(ctx, cq)
 	default:
@@ -361,7 +444,14 @@ func (d *Dispatcher) handlePrintCallback(ctx context.Context, cq *CallbackQuery,
 		return err
 	}
 
-	res, err := d.printer.PrintJob(ctx, j.FileName, j.PDFBytes)
+	opts := ipp.PrintOptions{Copies: 1, Duplex: false}
+	if j.Mode == job.ModeA4 {
+		if j.Copies >= 1 {
+			opts.Copies = j.Copies
+		}
+		opts.Duplex = j.Duplex
+	}
+	res, err := d.printer.PrintJobWithOptions(ctx, j.FileName, j.PDFBytes, opts)
 	if err != nil {
 		_ = d.client.AnswerCallbackQuery(ctx, cq.ID, "Print failed", true)
 		retryMarkup := &InlineKeyboardMarkup{
@@ -416,6 +506,12 @@ func (d *Dispatcher) handleModeCallback(ctx context.Context, cq *CallbackQuery, 
 	case job.ModeLabel:
 		if len(j.LabelPDFBytes) > 0 {
 			outputPDF = j.LabelPDFBytes
+		} else if len(j.SourceImageBytes) > 0 {
+			outputPDF, err = layout.ImageToLabelPDF(ctx, j.SourceImageBytes)
+			if err != nil {
+				_ = d.client.AnswerCallbackQuery(ctx, cq.ID, fmt.Sprintf("Failed to lay out label: %v", err), true)
+				return fmt.Errorf("layout image label for %s: %w", j.ID, err)
+			}
 		} else {
 			outputPDF, err = layout.LayoutQuarterLabel(ctx, j.RawPDFBytes)
 			if err != nil {
@@ -433,18 +529,16 @@ func (d *Dispatcher) handleModeCallback(ctx context.Context, cq *CallbackQuery, 
 		return fmt.Errorf("render preview for %s: %w", j.ID, err)
 	}
 
-	if _, err := d.jobs.SetMode(j.ID, targetMode, outputPDF); err != nil {
+	updated, err := d.jobs.SetMode(j.ID, targetMode, outputPDF)
+	if err != nil {
 		if errors.Is(err, job.ErrExpired) || errors.Is(err, job.ErrNotFound) {
 			return d.client.AnswerCallbackQuery(ctx, cq.ID, "This print job has expired. Please send /print again.", true)
 		}
 		return err
 	}
 
-	msgID := j.PreviewMsgID
-	if msgID == 0 && cq.Message != nil {
-		msgID = cq.Message.MessageID
-	}
-	if _, err := d.client.EditMessageMedia(ctx, j.ChatID, msgID, previewPNG, "preview.png", captionForMode(j.FileName, targetMode), buildJobMarkup(j.ID, targetMode)); err != nil {
+	msgID := previewMessageID(updated, cq)
+	if _, err := d.client.EditMessageMedia(ctx, updated.ChatID, msgID, previewPNG, "preview.png", captionForJob(updated), buildJobMarkup(updated)); err != nil {
 		return fmt.Errorf("edit preview media: %w", err)
 	}
 
@@ -455,41 +549,169 @@ func (d *Dispatcher) handleModeCallback(ctx context.Context, cq *CallbackQuery, 
 	return d.client.AnswerCallbackQuery(ctx, cq.ID, label, false)
 }
 
-func buildJobMarkup(jobID string, active job.Mode) *InlineKeyboardMarkup {
+func (d *Dispatcher) handleCopiesCallback(ctx context.Context, cq *CallbackQuery, payload string) error {
+	countStr, jobID, ok := strings.Cut(payload, ":")
+	if !ok || jobID == "" {
+		return nil
+	}
+	copies, err := strconv.Atoi(countStr)
+	if err != nil || copies < 1 || copies > 3 {
+		return nil
+	}
+
+	j, active, err := d.getActiveJobForCallback(ctx, cq, jobID)
+	if !active || err != nil {
+		return err
+	}
+	if j.Mode != job.ModeA4 {
+		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Switch to Full A4 to change copies.", false)
+	}
+	if j.Copies == copies {
+		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Already selected.", false)
+	}
+
+	updated, err := d.jobs.SetOptions(j.ID, copies, j.Duplex)
+	if err != nil {
+		return d.handleOptionsError(ctx, cq, err)
+	}
+	if _, err := d.client.EditMessageReplyMarkup(ctx, updated.ChatID, previewMessageID(updated, cq), buildJobMarkup(updated)); err != nil {
+		return fmt.Errorf("edit reply markup: %w", err)
+	}
+	return d.client.AnswerCallbackQuery(ctx, cq.ID, fmt.Sprintf("Copies: %d", copies), false)
+}
+
+func (d *Dispatcher) handleDuplexCallback(ctx context.Context, cq *CallbackQuery, payload string) error {
+	stateStr, jobID, ok := strings.Cut(payload, ":")
+	if !ok || jobID == "" {
+		return nil
+	}
+	var duplex bool
+	switch stateStr {
+	case "on":
+		duplex = true
+	case "off":
+		duplex = false
+	default:
+		return nil
+	}
+
+	j, active, err := d.getActiveJobForCallback(ctx, cq, jobID)
+	if !active || err != nil {
+		return err
+	}
+	if j.Mode != job.ModeA4 {
+		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Switch to Full A4 to change double-sided.", false)
+	}
+	if j.Duplex == duplex {
+		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Already selected.", false)
+	}
+
+	updated, err := d.jobs.SetOptions(j.ID, j.Copies, duplex)
+	if err != nil {
+		return d.handleOptionsError(ctx, cq, err)
+	}
+	if _, err := d.client.EditMessageReplyMarkup(ctx, updated.ChatID, previewMessageID(updated, cq), buildJobMarkup(updated)); err != nil {
+		return fmt.Errorf("edit reply markup: %w", err)
+	}
+	label := "Double-sided: Off"
+	if duplex {
+		label = "Double-sided: On"
+	}
+	return d.client.AnswerCallbackQuery(ctx, cq.ID, label, false)
+}
+
+func (d *Dispatcher) handleOptionsError(ctx context.Context, cq *CallbackQuery, err error) error {
+	if errors.Is(err, job.ErrExpired) || errors.Is(err, job.ErrNotFound) {
+		return d.client.AnswerCallbackQuery(ctx, cq.ID, "This print job has expired. Please send /print again.", true)
+	}
+	if errors.Is(err, job.ErrAlreadyPrinted) {
+		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Already printed.", false)
+	}
+	return err
+}
+
+func previewMessageID(j *job.Job, cq *CallbackQuery) int {
+	if j.PreviewMsgID != 0 {
+		return j.PreviewMsgID
+	}
+	if cq.Message != nil {
+		return cq.Message.MessageID
+	}
+	return 0
+}
+
+func buildJobMarkup(j *job.Job) *InlineKeyboardMarkup {
 	labelText := "¼ Label"
 	a4Text := "Full A4"
-	if active == job.ModeLabel {
+	if j.Mode == job.ModeLabel {
 		labelText = "✓ " + labelText
 	} else {
 		a4Text = "✓ " + a4Text
 	}
-	return &InlineKeyboardMarkup{
-		InlineKeyboard: [][]InlineKeyboardButton{
+
+	rows := [][]InlineKeyboardButton{
+		{
 			{
-				{
-					Text:         labelText,
-					CallbackData: modeCallbackPfx + string(job.ModeLabel) + ":" + jobID,
-				},
-				{
-					Text:         a4Text,
-					CallbackData: modeCallbackPfx + string(job.ModeA4) + ":" + jobID,
-				},
+				Text:         labelText,
+				CallbackData: modeCallbackPfx + string(job.ModeLabel) + ":" + j.ID,
 			},
 			{
-				{
-					Text:         "🖨 Print",
-					CallbackData: printCallbackPfx + jobID,
-				},
+				Text:         a4Text,
+				CallbackData: modeCallbackPfx + string(job.ModeA4) + ":" + j.ID,
 			},
 		},
 	}
+
+	if j.Mode == job.ModeA4 {
+		copies := j.Copies
+		if copies < 1 || copies > 3 {
+			copies = 1
+		}
+		optRow := make([]InlineKeyboardButton, 0, 4)
+		for n := 1; n <= 3; n++ {
+			txt := strconv.Itoa(n)
+			if copies == n {
+				txt = "✓ " + txt
+			}
+			optRow = append(optRow, InlineKeyboardButton{
+				Text:         txt,
+				CallbackData: fmt.Sprintf("%s%d:%s", copiesCallbackPfx, n, j.ID),
+			})
+		}
+		duplexText := "Double-sided: Off"
+		duplexData := duplexCallbackPfx + "on:" + j.ID
+		if j.Duplex {
+			duplexText = "Double-sided: On"
+			duplexData = duplexCallbackPfx + "off:" + j.ID
+		}
+		optRow = append(optRow, InlineKeyboardButton{
+			Text:         duplexText,
+			CallbackData: duplexData,
+		})
+		rows = append(rows, optRow)
+	}
+
+	rows = append(rows, []InlineKeyboardButton{
+		{
+			Text:         "🖨 Print",
+			CallbackData: printCallbackPfx + j.ID,
+		},
+	})
+
+	return &InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
-func captionForMode(fileName string, mode job.Mode) string {
-	if mode == job.ModeLabel {
-		return fmt.Sprintf("📄 %s — ¼ Label", fileName)
+func captionForJob(j *job.Job) string {
+	var base string
+	if j.Mode == job.ModeLabel {
+		base = fmt.Sprintf("📄 %s — ¼ Label", j.FileName)
+	} else {
+		base = fmt.Sprintf("📄 %s — Full A4", j.FileName)
 	}
-	return fmt.Sprintf("📄 %s — Full A4", fileName)
+	if j.LowResPhoto {
+		return base + "\n" + lowResPhotoWarning
+	}
+	return base
 }
 
 func formatPrintError(err error) string {
@@ -546,14 +768,91 @@ func (d *Dispatcher) handleUpdateCallback(ctx context.Context, cq *CallbackQuery
 	return sendErr
 }
 
-func extractPrintPDF(msg *Message, botUsername string) (*Document, bool) {
-	if msg.Document != nil && isPDF(msg.Document) && isBotCommand(msg.Caption, "print", botUsername) {
-		return msg.Document, true
+type printInput struct {
+	fileID            string
+	fileName          string
+	isImage           bool
+	isCompressedPhoto bool
+	photoWidth        int
+	photoHeight       int
+}
+
+func extractPrintInput(msg *Message, botUsername string) (printInput, bool) {
+	if isBotCommand(msg.Caption, "print", botUsername) {
+		if in, ok := mediaFromMessage(msg); ok {
+			return in, true
+		}
 	}
-	if msg.ReplyToMessage != nil && msg.ReplyToMessage.Document != nil && isPDF(msg.ReplyToMessage.Document) && isBotCommand(msg.Text, "print", botUsername) {
-		return msg.ReplyToMessage.Document, true
+	if msg.ReplyToMessage != nil && isBotCommand(msg.Text, "print", botUsername) {
+		if in, ok := mediaFromMessage(msg.ReplyToMessage); ok {
+			return in, true
+		}
 	}
-	return nil, false
+	return printInput{}, false
+}
+
+func mediaFromMessage(msg *Message) (printInput, bool) {
+	if msg == nil {
+		return printInput{}, false
+	}
+	if msg.Document != nil {
+		if isPDF(msg.Document) {
+			name := msg.Document.FileName
+			if name == "" {
+				name = "document.pdf"
+			}
+			return printInput{fileID: msg.Document.FileID, fileName: name}, true
+		}
+		if isSupportedImageDoc(msg.Document) {
+			name := msg.Document.FileName
+			if name == "" {
+				name = defaultImageFileName(msg.Document.MimeType)
+			}
+			return printInput{fileID: msg.Document.FileID, fileName: name, isImage: true}, true
+		}
+	}
+	if len(msg.Photo) > 0 {
+		best := largestPhotoSize(msg.Photo)
+		return printInput{
+			fileID:            best.FileID,
+			fileName:          "photo.jpg",
+			isImage:           true,
+			isCompressedPhoto: true,
+			photoWidth:        best.Width,
+			photoHeight:       best.Height,
+		}, true
+	}
+	return printInput{}, false
+}
+
+func largestPhotoSize(photos []PhotoSize) PhotoSize {
+	best := photos[0]
+	bestArea := int64(best.Width) * int64(best.Height)
+	for _, p := range photos[1:] {
+		area := int64(p.Width) * int64(p.Height)
+		switch {
+		case area > bestArea:
+			best, bestArea = p, area
+		case area == bestArea && p.FileSize >= best.FileSize:
+			best = p
+		}
+	}
+	return best
+}
+
+func isLowResPhoto(photoW, photoH, decodedW, decodedH int) bool {
+	w, h := photoW, photoH
+	if w <= 0 || h <= 0 {
+		w, h = decodedW, decodedH
+	}
+	if w <= 0 || h <= 0 {
+		return true
+	}
+	longSide, shortSide := w, h
+	if shortSide > longSide {
+		longSide, shortSide = shortSide, longSide
+	}
+	return longSide < minBarcodeLongPx || shortSide < minBarcodeShortPx
 }
 
 func isPDF(doc *Document) bool {
@@ -564,6 +863,33 @@ func isPDF(doc *Document) bool {
 		return true
 	}
 	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(doc.FileName)), ".pdf")
+}
+
+func isSupportedImageDoc(doc *Document) bool {
+	if doc == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(doc.MimeType)) {
+	case "image/jpeg", "image/jpg", "image/png", "image/webp":
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(doc.FileName))) {
+	case ".jpg", ".jpeg", ".png", ".webp":
+		return true
+	default:
+		return false
+	}
+}
+
+func defaultImageFileName(mime string) string {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "image/png":
+		return "image.png"
+	case "image/webp":
+		return "image.webp"
+	default:
+		return "image.jpg"
+	}
 }
 
 func isBotCommand(raw, cmd, botUsername string) bool {

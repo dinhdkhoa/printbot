@@ -42,6 +42,12 @@ const (
 	minAdaptiveBackoff    = 10 * time.Millisecond
 )
 
+// PrintOptions configures job-level IPP attributes for Print-Job.
+type PrintOptions struct {
+	Copies int
+	Duplex bool
+}
+
 // PrintResult summarizes non-fatal warnings and status from a submitted print job.
 type PrintResult struct {
 	TonerLow bool
@@ -250,14 +256,23 @@ func (c *Client) GetPrinterAttributes(ctx context.Context) (PrinterAttributes, e
 	return attrs, nil
 }
 
-// PrintJob inspects printer readiness, negotiates format, and submits pdfBytes via Print-Job,
-// retrying transient errors with exponential backoff up to the configured retry timeout.
+// PrintJob inspects printer readiness, negotiates format, and submits pdfBytes via Print-Job
+// with default options (1 copy, single-sided), retrying transient errors with exponential backoff.
 func (c *Client) PrintJob(ctx context.Context, jobName string, pdfBytes []byte) (PrintResult, error) {
+	return c.PrintJobWithOptions(ctx, jobName, pdfBytes, PrintOptions{Copies: 1})
+}
+
+// PrintJobWithOptions inspects printer readiness, negotiates format, and submits pdfBytes via Print-Job
+// with the requested copies and duplex options, retrying transient errors up to the configured retry timeout.
+func (c *Client) PrintJobWithOptions(ctx context.Context, jobName string, pdfBytes []byte, opts PrintOptions) (PrintResult, error) {
 	if len(pdfBytes) == 0 {
 		return PrintResult{}, errors.New("empty PDF payload")
 	}
 	if strings.TrimSpace(jobName) == "" {
 		jobName = "printbot-job"
+	}
+	if opts.Copies < 1 {
+		opts.Copies = 1
 	}
 
 	deadline := c.now().Add(c.retryTimeout)
@@ -266,7 +281,7 @@ func (c *Client) PrintJob(ctx context.Context, jobName string, pdfBytes []byte) 
 	var cachedPayload []byte
 
 	for {
-		res, err := c.attemptPrint(ctx, jobName, pdfBytes, &cachedFmt, &cachedPayload)
+		res, err := c.attemptPrint(ctx, jobName, pdfBytes, opts, &cachedFmt, &cachedPayload)
 		if err == nil {
 			return res, nil
 		}
@@ -308,7 +323,7 @@ func (c *Client) initialRetryBackoff() time.Duration {
 	return b
 }
 
-func (c *Client) attemptPrint(ctx context.Context, jobName string, pdfBytes []byte, cachedFmt *string, cachedPayload *[]byte) (PrintResult, error) {
+func (c *Client) attemptPrint(ctx context.Context, jobName string, pdfBytes []byte, opts PrintOptions, cachedFmt *string, cachedPayload *[]byte) (PrintResult, error) {
 	attrs, err := c.GetPrinterAttributes(ctx)
 	if err != nil {
 		return PrintResult{}, err
@@ -324,6 +339,15 @@ func (c *Client) attemptPrint(ctx context.Context, jobName string, pdfBytes []by
 		return PrintResult{}, err
 	}
 
+	copies := opts.Copies
+	if copies < 1 {
+		copies = 1
+	}
+	sides := "one-sided"
+	if opts.Duplex {
+		sides = "two-sided-long-edge"
+	}
+
 	reqID := c.nextReqID()
 	var frame bytes.Buffer
 	writeHeader(&frame, opPrintJob, reqID)
@@ -334,6 +358,9 @@ func (c *Client) attemptPrint(ctx context.Context, jobName string, pdfBytes []by
 	writeAttr(&frame, tagNameWithoutLang, "requesting-user-name", "printbot")
 	writeAttr(&frame, tagNameWithoutLang, "job-name", jobName)
 	writeAttr(&frame, tagMimeMediaType, "document-format", docFormat)
+	frame.WriteByte(tagJobAttributes)
+	writeIntAttr(&frame, tagInteger, "copies", int32(copies))
+	writeAttr(&frame, tagKeyword, "sides", sides)
 	frame.WriteByte(tagEndOfAttributes)
 	frame.Write(payload)
 
@@ -557,6 +584,14 @@ func writeAttr(b *bytes.Buffer, tag uint8, name, val string) {
 	b.WriteString(name)
 	_ = binary.Write(b, binary.BigEndian, uint16(len(val)))
 	b.WriteString(val)
+}
+
+func writeIntAttr(b *bytes.Buffer, tag uint8, name string, val int32) {
+	b.WriteByte(tag)
+	_ = binary.Write(b, binary.BigEndian, uint16(len(name)))
+	b.WriteString(name)
+	_ = binary.Write(b, binary.BigEndian, uint16(4))
+	_ = binary.Write(b, binary.BigEndian, val)
 }
 
 func writeMultiAttr(b *bytes.Buffer, tag uint8, name string, vals []string) {
