@@ -34,6 +34,7 @@ type Options struct {
 	ExitFn         update.ExitFunc
 	Now            func() time.Time
 	Sleep          func(context.Context, time.Duration) error
+	AlbumWait      time.Duration
 	Logger         *log.Logger
 }
 
@@ -132,5 +133,14 @@ func RunWithOptions(ctx context.Context, cfg config.Config, httpClient *http.Cli
 	store := job.NewStore(cfg.PendingTTL, opts.Now)
 	dispatcher := bot.NewDispatcher(tg, cfg.GroupID, store, printer, logger)
 	dispatcher.SetUpdater(updater)
+	if cfg.PendingTTL > 0 {
+		dispatcher.SetPendingTTL(cfg.PendingTTL)
+	}
+	if opts.Now != nil {
+		dispatcher.SetClock(opts.Now)
+	}
+	if opts.AlbumWait > 0 {
+		dispatcher.SetAlbumWait(opts.AlbumWait)
+	}
 	return dispatcher.Run(ctx)
 }

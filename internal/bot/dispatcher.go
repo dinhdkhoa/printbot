@@ -20,6 +20,7 @@ import (
 
 const (
 	pollTimeoutSec     = 30
+	defaultAlbumWait   = 2 * time.Second
 	printCallbackPfx   = "print:"
 	modeCallbackPfx    = "mode:"
 	copiesCallbackPfx  = "copies:"
@@ -52,17 +53,29 @@ type Printer interface {
 	PrintJobWithOptions(ctx context.Context, jobName string, pdfBytes []byte, opts ipp.PrintOptions) (ipp.PrintResult, error)
 }
 
+type pendingAlbum struct {
+	chatID       int64
+	userID       int64
+	replyMsgID   int
+	mediaGroupID string
+	resetCh      chan struct{}
+}
+
 // Dispatcher handles Telegram long polling and routes allowed-group commands and callbacks.
 type Dispatcher struct {
 	client      *Client
 	groupID     int64
 	botUsername string
 	jobs        *job.Store
+	mediaIdx    *mediaIndex
 	printer     Printer
 	updater     *update.Updater
 	logger      *log.Logger
 
 	mu             sync.Mutex
+	albumWait      time.Duration
+	pendingAlbums  map[string]*pendingAlbum
+	wg             sync.WaitGroup
 	inRunLoop      bool
 	pendingRestart bool
 	updating       bool
@@ -74,17 +87,45 @@ func NewDispatcher(client *Client, groupID int64, jobs *job.Store, printer Print
 		logger = log.Default()
 	}
 	return &Dispatcher{
-		client:  client,
-		groupID: groupID,
-		jobs:    jobs,
-		printer: printer,
-		logger:  logger,
+		client:        client,
+		groupID:       groupID,
+		jobs:          jobs,
+		mediaIdx:      newMediaIndex(defaultMediaTTL, nil),
+		printer:       printer,
+		logger:        logger,
+		albumWait:     defaultAlbumWait,
+		pendingAlbums: make(map[string]*pendingAlbum),
 	}
 }
 
 // SetUpdater attaches a self-updater for /update and post-restart notifications.
 func (d *Dispatcher) SetUpdater(u *update.Updater) {
 	d.updater = u
+}
+
+// SetAlbumWait overrides the settle delay used to gather sibling items of an album.
+func (d *Dispatcher) SetAlbumWait(wait time.Duration) {
+	if wait < 0 {
+		wait = 0
+	}
+	d.mu.Lock()
+	d.albumWait = wait
+	d.mu.Unlock()
+}
+
+// SetPendingTTL configures the retention TTL for the in-memory media & album index.
+func (d *Dispatcher) SetPendingTTL(ttl time.Duration) {
+	d.mediaIdx.setTTL(ttl)
+}
+
+// SetClock configures the clock function used by the in-memory media & album index.
+func (d *Dispatcher) SetClock(nowFn func() time.Time) {
+	d.mediaIdx.setClock(nowFn)
+}
+
+// Wait blocks until all in-flight asynchronous album gatherers have finished.
+func (d *Dispatcher) Wait() {
+	d.wg.Wait()
 }
 
 // Run fetches bot identity, sends any pending post-update confirmation, and long-polls Telegram updates.
@@ -99,11 +140,15 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		d.logger.Printf("post-update notification error: %v", err)
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+
 	d.mu.Lock()
 	d.inRunLoop = true
 	d.pendingRestart = false
 	d.mu.Unlock()
 	defer func() {
+		cancelRun()
+		d.wg.Wait()
 		d.mu.Lock()
 		d.inRunLoop = false
 		d.mu.Unlock()
@@ -131,7 +176,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 			if upd.UpdateID >= offset {
 				offset = upd.UpdateID + 1
 			}
-			if err := d.HandleUpdate(ctx, upd); err != nil && ctx.Err() == nil {
+			if err := d.HandleUpdate(runCtx, upd); err != nil && ctx.Err() == nil {
 				d.logger.Printf("handle update %d error: %v", upd.UpdateID, err)
 			}
 			if d.consumeRestartRequested() {
@@ -210,18 +255,12 @@ func (d *Dispatcher) handleMessage(ctx context.Context, msg *Message) error {
 		return d.handleUpdateCommand(ctx, msg)
 	}
 
-	input, ok := extractPrintInput(msg, d.botUsername)
-	if !ok {
-		return nil
-	}
-
-	fileMeta, err := d.client.GetFile(ctx, input.fileID)
-	if err != nil {
-		return fmt.Errorf("getFile: %w", err)
-	}
-	rawBytes, err := d.client.DownloadFile(ctx, fileMeta.FilePath)
-	if err != nil {
-		return fmt.Errorf("download media: %w", err)
+	in, hasMedia := mediaFromMessage(msg)
+	if hasMedia {
+		d.mediaIdx.record(msg, in)
+		if msg.MediaGroupID != "" {
+			d.resetPendingAlbum(msg.MediaGroupID)
+		}
 	}
 
 	var userID int64
@@ -229,19 +268,264 @@ func (d *Dispatcher) handleMessage(ctx context.Context, msg *Message) error {
 		userID = msg.From.ID
 	}
 
-	var (
-		params     job.CreateParams
-		previewPNG []byte
-	)
-	if input.isImage {
-		params, previewPNG, err = d.prepareImageJob(ctx, msg.Chat.ID, userID, msg.MessageID, input, rawBytes)
-	} else {
-		params, previewPNG, err = d.preparePDFJob(ctx, msg.Chat.ID, userID, msg.MessageID, input.fileName, rawBytes)
+	if isBotCommand(msg.Caption, "print", d.botUsername) && hasMedia {
+		if msg.MediaGroupID != "" {
+			d.triggerAlbumPrint(ctx, msg, userID)
+			return nil
+		}
+		item := itemFromInput(msg.MessageID, "", in)
+		return d.processBatch(ctx, msg.Chat.ID, userID, msg.MessageID, []cachedMediaItem{item})
 	}
+
+	if msg.ReplyToMessage != nil && isBotCommand(msg.Text, "print", d.botUsername) {
+		items := d.mediaIdx.resolveReply(msg.ReplyToMessage)
+		if len(items) == 0 {
+			return nil
+		}
+		return d.processBatch(ctx, msg.Chat.ID, userID, msg.MessageID, items)
+	}
+
+	return nil
+}
+
+func (d *Dispatcher) resetPendingAlbum(mediaGroupID string) {
+	d.mu.Lock()
+	pa := d.pendingAlbums[mediaGroupID]
+	d.mu.Unlock()
+	if pa != nil {
+		select {
+		case pa.resetCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (d *Dispatcher) triggerAlbumPrint(ctx context.Context, msg *Message, userID int64) {
+	d.mu.Lock()
+	if pa, exists := d.pendingAlbums[msg.MediaGroupID]; exists {
+		d.mu.Unlock()
+		select {
+		case pa.resetCh <- struct{}{}:
+		default:
+		}
+		return
+	}
+	pa := &pendingAlbum{
+		chatID:       msg.Chat.ID,
+		userID:       userID,
+		replyMsgID:   msg.MessageID,
+		mediaGroupID: msg.MediaGroupID,
+		resetCh:      make(chan struct{}, 1),
+	}
+	wait := d.albumWait
+	d.pendingAlbums[msg.MediaGroupID] = pa
+	d.wg.Add(1)
+	d.mu.Unlock()
+
+	go d.waitAndProcessAlbum(ctx, pa, wait)
+}
+
+func (d *Dispatcher) removePendingAlbum(mediaGroupID string, pa *pendingAlbum) {
+	d.mu.Lock()
+	if cur, ok := d.pendingAlbums[mediaGroupID]; ok && cur == pa {
+		delete(d.pendingAlbums, mediaGroupID)
+	}
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) waitAndProcessAlbum(ctx context.Context, pa *pendingAlbum, wait time.Duration) {
+	defer d.wg.Done()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			d.removePendingAlbum(pa.mediaGroupID, pa)
+			return
+		case <-pa.resetCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(wait)
+		case <-timer.C:
+			d.removePendingAlbum(pa.mediaGroupID, pa)
+			items := d.mediaIdx.getGroup(pa.mediaGroupID)
+			if len(items) == 0 {
+				return
+			}
+			if err := d.processBatch(ctx, pa.chatID, pa.userID, pa.replyMsgID, items); err != nil && ctx.Err() == nil {
+				d.logger.Printf("process album %s error: %v", pa.mediaGroupID, err)
+			}
+			return
+		}
+	}
+}
+
+func (d *Dispatcher) processBatch(ctx context.Context, chatID, userID int64, replyMsgID int, items []cachedMediaItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(items) == 1 {
+		return d.processSingleItem(ctx, chatID, userID, replyMsgID, items[0])
+	}
+	return d.processAlbumItems(ctx, chatID, userID, replyMsgID, items)
+}
+
+func (d *Dispatcher) downloadMediaItem(ctx context.Context, item cachedMediaItem) ([]byte, error) {
+	fileMeta, err := d.client.GetFile(ctx, item.fileID)
+	if err != nil {
+		return nil, fmt.Errorf("getFile: %w", err)
+	}
+	rawBytes, err := d.client.DownloadFile(ctx, fileMeta.FilePath)
+	if err != nil {
+		return nil, fmt.Errorf("download media: %w", err)
+	}
+	return rawBytes, nil
+}
+
+func (d *Dispatcher) processSingleItem(ctx context.Context, chatID, userID int64, replyMsgID int, item cachedMediaItem) error {
+	rawBytes, err := d.downloadMediaItem(ctx, item)
 	if err != nil {
 		return err
 	}
 
+	var (
+		params     job.CreateParams
+		previewPNG []byte
+	)
+	if item.isImage {
+		in := printInput{
+			fileID:            item.fileID,
+			fileName:          item.fileName,
+			mimeType:          item.mimeType,
+			isImage:           true,
+			isCompressedPhoto: item.isCompressedPhoto,
+			photoWidth:        item.photoWidth,
+			photoHeight:       item.photoHeight,
+		}
+		params, previewPNG, err = d.prepareImageJob(ctx, chatID, userID, replyMsgID, in, rawBytes)
+	} else {
+		params, previewPNG, err = d.preparePDFJob(ctx, chatID, userID, replyMsgID, item.fileName, rawBytes)
+	}
+	if err != nil {
+		return err
+	}
+	return d.publishPendingJob(ctx, chatID, replyMsgID, params, previewPNG)
+}
+
+func (d *Dispatcher) processAlbumItems(ctx context.Context, chatID, userID int64, replyMsgID int, items []cachedMediaItem) error {
+	if len(items) > maxAlbumItems {
+		items = items[:maxAlbumItems]
+	}
+
+	batchItems := make([]job.BatchItem, 0, len(items))
+	page1PNGs := make([][]byte, 0, len(items))
+	a4PDFs := make([][]byte, 0, len(items))
+	var (
+		labelVotes int
+		lowRes     bool
+	)
+
+	for _, item := range items {
+		rawBytes, err := d.downloadMediaItem(ctx, item)
+		if err != nil {
+			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to download %s: %v", item.fileName, err), nil)
+			return err
+		}
+
+		batchItems = append(batchItems, job.BatchItem{
+			FileName: item.fileName,
+			RawBytes: rawBytes,
+			IsImage:  item.isImage,
+		})
+
+		if item.isImage {
+			page1PNGs = append(page1PNGs, nil)
+			norm, err := layout.DecodeImage(rawBytes)
+			if err != nil {
+				_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to decode image %s: %v", item.fileName, err), nil)
+				return fmt.Errorf("decode image %s: %w", item.fileName, err)
+			}
+			a4PDF, err := norm.ToA4PDF()
+			if err != nil {
+				_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to prepare image %s: %v", item.fileName, err), nil)
+				return fmt.Errorf("image to A4 PDF %s: %w", item.fileName, err)
+			}
+			a4PDFs = append(a4PDFs, a4PDF)
+			if norm.GuessMode() == job.ModeLabel {
+				labelVotes++
+			}
+			if item.isCompressedPhoto && isLowResPhoto(item.photoWidth, item.photoHeight, norm.Width, norm.Height) {
+				lowRes = true
+			}
+			continue
+		}
+
+		a4PDFs = append(a4PDFs, rawBytes)
+		p1PNG, err := render.PreviewPNG(ctx, rawBytes)
+		if err != nil {
+			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to render PDF %s: %v", item.fileName, err), nil)
+			return fmt.Errorf("render preview %s: %w", item.fileName, err)
+		}
+		page1PNGs = append(page1PNGs, p1PNG)
+		m, err := layout.GuessModeWithPNG(rawBytes, p1PNG)
+		if err != nil {
+			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to inspect PDF %s: %v", item.fileName, err), nil)
+			return fmt.Errorf("guess mode %s: %w", item.fileName, err)
+		}
+		if m == job.ModeLabel {
+			labelVotes++
+		}
+	}
+
+	rawMergedPDF, err := layout.MergePDFs(a4PDFs)
+	if err != nil {
+		_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to combine album PDFs: %v", err), nil)
+		return fmt.Errorf("merge album PDFs: %w", err)
+	}
+
+	mode := job.ModeA4
+	if labelVotes*2 >= len(items) {
+		mode = job.ModeLabel
+	}
+
+	var (
+		labelPDF   []byte
+		previewPDF = rawMergedPDF
+	)
+	if mode == job.ModeLabel {
+		labelPDF, err = layoutBatchQuarterLabels(ctx, batchItems, page1PNGs)
+		if err != nil {
+			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to lay out album labels: %v", err), nil)
+			return fmt.Errorf("layout album labels: %w", err)
+		}
+		previewPDF = labelPDF
+	}
+
+	previewPNG, err := render.PreviewAllPagesPNG(ctx, previewPDF)
+	if err != nil {
+		_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to render album preview: %v", err), nil)
+		return fmt.Errorf("render album preview: %w", err)
+	}
+
+	params := job.CreateParams{
+		ChatID:        chatID,
+		UserID:        userID,
+		FileName:      fmt.Sprintf("Album (%d items)", len(items)),
+		Mode:          mode,
+		LowResPhoto:   lowRes,
+		BatchItems:    batchItems,
+		RawPDFBytes:   rawMergedPDF,
+		LabelPDFBytes: labelPDF,
+	}
+	return d.publishPendingJob(ctx, chatID, replyMsgID, params, previewPNG)
+}
+
+func (d *Dispatcher) publishPendingJob(ctx context.Context, chatID int64, replyMsgID int, params job.CreateParams, previewPNG []byte) error {
 	pending, err := d.jobs.CreateWithParams(params)
 	if err != nil {
 		return fmt.Errorf("create pending job: %w", err)
@@ -249,12 +533,36 @@ func (d *Dispatcher) handleMessage(ctx context.Context, msg *Message) error {
 
 	markup := buildJobMarkup(pending)
 	caption := captionForJob(pending)
-	sent, err := d.client.SendPhoto(ctx, msg.Chat.ID, msg.MessageID, previewPNG, "preview.png", caption, markup)
+	sent, err := d.client.SendPhoto(ctx, chatID, replyMsgID, previewPNG, "preview.png", caption, markup)
 	if err != nil {
 		return fmt.Errorf("send preview photo: %w", err)
 	}
 	d.jobs.SetPreviewMsgID(pending.ID, sent.MessageID)
 	return nil
+}
+
+func layoutBatchQuarterLabels(ctx context.Context, items []job.BatchItem, page1PNGs [][]byte) ([]byte, error) {
+	labels := make([]layout.PreparedLabel, 0, len(items))
+	for i, item := range items {
+		if item.IsImage {
+			lbl, err := layout.PrepareImageForLabel(item.RawBytes)
+			if err != nil {
+				return nil, fmt.Errorf("prepare image %s: %w", item.FileName, err)
+			}
+			labels = append(labels, lbl)
+			continue
+		}
+		var page1PNG []byte
+		if i < len(page1PNGs) {
+			page1PNG = page1PNGs[i]
+		}
+		pdfLabels, err := layout.PrepareLabelPages(ctx, item.RawBytes, page1PNG)
+		if err != nil {
+			return nil, fmt.Errorf("prepare PDF %s: %w", item.FileName, err)
+		}
+		labels = append(labels, pdfLabels...)
+	}
+	return layout.BuildLabelSheets(labels)
 }
 
 func (d *Dispatcher) preparePDFJob(ctx context.Context, chatID, userID int64, replyMsgID int, fileName string, pdfBytes []byte) (job.CreateParams, []byte, error) {
@@ -278,10 +586,16 @@ func (d *Dispatcher) preparePDFJob(ctx context.Context, chatID, userID int64, re
 			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to lay out label: %v", err), nil)
 			return job.CreateParams{}, nil, fmt.Errorf("layout label: %w", err)
 		}
-		previewPNG, err = render.PreviewPNG(ctx, labelPDF)
+		previewPNG, err = render.PreviewAllPagesPNG(ctx, labelPDF)
 		if err != nil {
 			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to render PDF preview: %v", err), nil)
 			return job.CreateParams{}, nil, fmt.Errorf("render label preview: %w", err)
+		}
+	} else {
+		previewPNG, err = render.PreviewAllPagesPNG(ctx, pdfBytes)
+		if err != nil {
+			_, _ = d.client.SendMessage(ctx, chatID, replyMsgID, fmt.Sprintf("❌ Failed to render PDF preview: %v", err), nil)
+			return job.CreateParams{}, nil, fmt.Errorf("render PDF preview: %w", err)
 		}
 	}
 
@@ -506,6 +820,12 @@ func (d *Dispatcher) handleModeCallback(ctx context.Context, cq *CallbackQuery, 
 	case job.ModeLabel:
 		if len(j.LabelPDFBytes) > 0 {
 			outputPDF = j.LabelPDFBytes
+		} else if len(j.BatchItems) > 0 {
+			outputPDF, err = layoutBatchQuarterLabels(ctx, j.BatchItems, nil)
+			if err != nil {
+				_ = d.client.AnswerCallbackQuery(ctx, cq.ID, fmt.Sprintf("Failed to lay out label: %v", err), true)
+				return fmt.Errorf("layout batch labels for %s: %w", j.ID, err)
+			}
 		} else if len(j.SourceImageBytes) > 0 {
 			outputPDF, err = layout.ImageToLabelPDF(ctx, j.SourceImageBytes)
 			if err != nil {
@@ -523,7 +843,7 @@ func (d *Dispatcher) handleModeCallback(ctx context.Context, cq *CallbackQuery, 
 		outputPDF = j.RawPDFBytes
 	}
 
-	previewPNG, err := render.PreviewPNG(ctx, outputPDF)
+	previewPNG, err := render.PreviewAllPagesPNG(ctx, outputPDF)
 	if err != nil {
 		_ = d.client.AnswerCallbackQuery(ctx, cq.ID, fmt.Sprintf("Failed to render preview: %v", err), true)
 		return fmt.Errorf("render preview for %s: %w", j.ID, err)
@@ -771,24 +1091,11 @@ func (d *Dispatcher) handleUpdateCallback(ctx context.Context, cq *CallbackQuery
 type printInput struct {
 	fileID            string
 	fileName          string
+	mimeType          string
 	isImage           bool
 	isCompressedPhoto bool
 	photoWidth        int
 	photoHeight       int
-}
-
-func extractPrintInput(msg *Message, botUsername string) (printInput, bool) {
-	if isBotCommand(msg.Caption, "print", botUsername) {
-		if in, ok := mediaFromMessage(msg); ok {
-			return in, true
-		}
-	}
-	if msg.ReplyToMessage != nil && isBotCommand(msg.Text, "print", botUsername) {
-		if in, ok := mediaFromMessage(msg.ReplyToMessage); ok {
-			return in, true
-		}
-	}
-	return printInput{}, false
 }
 
 func mediaFromMessage(msg *Message) (printInput, bool) {
@@ -801,14 +1108,14 @@ func mediaFromMessage(msg *Message) (printInput, bool) {
 			if name == "" {
 				name = "document.pdf"
 			}
-			return printInput{fileID: msg.Document.FileID, fileName: name}, true
+			return printInput{fileID: msg.Document.FileID, fileName: name, mimeType: msg.Document.MimeType}, true
 		}
 		if isSupportedImageDoc(msg.Document) {
 			name := msg.Document.FileName
 			if name == "" {
 				name = defaultImageFileName(msg.Document.MimeType)
 			}
-			return printInput{fileID: msg.Document.FileID, fileName: name, isImage: true}, true
+			return printInput{fileID: msg.Document.FileID, fileName: name, mimeType: msg.Document.MimeType, isImage: true}, true
 		}
 	}
 	if len(msg.Photo) > 0 {
@@ -816,6 +1123,7 @@ func mediaFromMessage(msg *Message) (printInput, bool) {
 		return printInput{
 			fileID:            best.FileID,
 			fileName:          "photo.jpg",
+			mimeType:          "image/jpeg",
 			isImage:           true,
 			isCompressedPhoto: true,
 			photoWidth:        best.Width,

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/color"
 	"image/png"
 	"testing"
 
@@ -125,4 +127,57 @@ func TestRenderRejectsInvalidPDF(t *testing.T) {
 	if _, err := render.PreviewPNG(context.Background(), []byte("not a pdf")); err == nil {
 		t.Fatal("expected error for invalid PDF")
 	}
+	if _, err := render.PreviewAllPagesPNG(context.Background(), []byte("not a pdf")); err == nil {
+		t.Fatal("expected error for invalid PDF in PreviewAllPagesPNG")
+	}
+}
+
+func TestPreviewAllPagesPNG(t *testing.T) {
+	ctx := context.Background()
+
+	// Single page should match single-page dimensions.
+	singlePNG, err := render.PreviewAllPagesPNG(ctx, buildTestPDF(1))
+	if err != nil {
+		t.Fatalf("PreviewAllPagesPNG(1 page): %v", err)
+	}
+	singleImg, err := png.Decode(bytes.NewReader(singlePNG))
+	if err != nil {
+		t.Fatalf("png.Decode(single): %v", err)
+	}
+
+	// Two pages should produce a wider combined PNG showing both pages side-by-side.
+	twoPNG, err := render.PreviewAllPagesPNG(ctx, buildTestPDF(2))
+	if err != nil {
+		t.Fatalf("PreviewAllPagesPNG(2 pages): %v", err)
+	}
+	twoImg, err := png.Decode(bytes.NewReader(twoPNG))
+	if err != nil {
+		t.Fatalf("png.Decode(two): %v", err)
+	}
+	if twoImg.Bounds().Dx() <= singleImg.Bounds().Dx()*3/2 {
+		t.Fatalf("expected 2-page combined PNG width (%d) to be substantially wider than 1-page (%d)",
+			twoImg.Bounds().Dx(), singleImg.Bounds().Dx())
+	}
+
+	// Verify both left half (page 1) and right half (page 2) contain dark ink from the PDF rectangles.
+	midX := twoImg.Bounds().Dx() / 2
+	if !hasDarkInk(twoImg, image.Rect(30, 30, midX-30, twoImg.Bounds().Dy()-30)) {
+		t.Error("expected ink on left page of combined preview")
+	}
+	if !hasDarkInk(twoImg, image.Rect(midX+30, 30, twoImg.Bounds().Dx()-30, twoImg.Bounds().Dy()-30)) {
+		t.Error("expected ink on right page of combined preview")
+	}
+}
+
+func hasDarkInk(img image.Image, r image.Rectangle) bool {
+	b := r.Intersect(img.Bounds())
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
+			if c.R < 50 && c.G < 50 && c.B < 50 {
+				return true
+			}
+		}
+	}
+	return false
 }

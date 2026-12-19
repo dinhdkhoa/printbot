@@ -22,6 +22,13 @@ var (
 	ErrAlreadyPrinted = errors.New("job already printed")
 )
 
+// BatchItem stores the raw source bytes of a single item in an album print job.
+type BatchItem struct {
+	FileName string
+	RawBytes []byte
+	IsImage  bool
+}
+
 // Job represents a pending or printed print job in memory.
 type Job struct {
 	ID               string
@@ -34,6 +41,7 @@ type Job struct {
 	Duplex           bool
 	LowResPhoto      bool
 	SourceImageBytes []byte
+	BatchItems       []BatchItem
 	RawPDFBytes      []byte
 	LabelPDFBytes    []byte
 	PDFBytes         []byte
@@ -50,6 +58,7 @@ type CreateParams struct {
 	Mode             Mode
 	LowResPhoto      bool
 	SourceImageBytes []byte
+	BatchItems       []BatchItem
 	RawPDFBytes      []byte
 	LabelPDFBytes    []byte
 }
@@ -106,6 +115,7 @@ func (s *Store) CreateWithParams(p CreateParams) (*Job, error) {
 	rawCopy := cloneBytes(p.RawPDFBytes)
 	labelCopy := cloneBytes(p.LabelPDFBytes)
 	imgCopy := cloneBytes(p.SourceImageBytes)
+	batchCopy := cloneBatchItems(p.BatchItems)
 	active := rawCopy
 	if mode == ModeLabel && len(labelCopy) > 0 {
 		active = labelCopy
@@ -121,6 +131,7 @@ func (s *Store) CreateWithParams(p CreateParams) (*Job, error) {
 		Duplex:           false,
 		LowResPhoto:      p.LowResPhoto,
 		SourceImageBytes: imgCopy,
+		BatchItems:       batchCopy,
 		RawPDFBytes:      rawCopy,
 		LabelPDFBytes:    labelCopy,
 		PDFBytes:         active,
@@ -233,6 +244,21 @@ func (s *Store) getActiveLocked(id string, now time.Time) (*Job, error) {
 		return nil, ErrExpired
 	}
 	return j, nil
+}
+
+func cloneBatchItems(items []BatchItem) []BatchItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]BatchItem, len(items))
+	for i, it := range items {
+		out[i] = BatchItem{
+			FileName: it.FileName,
+			RawBytes: cloneBytes(it.RawBytes),
+			IsImage:  it.IsImage,
+		}
+	}
+	return out
 }
 
 func cloneBytes(b []byte) []byte {

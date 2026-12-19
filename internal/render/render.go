@@ -5,19 +5,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+
+	xdraw "golang.org/x/image/draw"
 )
 
 const (
-	previewDPI  = 150
-	rasterDPI   = 600
-	inputName   = "input.pdf"
-	outputStem  = "page"
+	previewDPI      = 150
+	rasterDPI       = 600
+	gridPaddingPx   = 24
+	gridBorderPx    = 2
+	maxTelegramSum  = 9500
+	inputName       = "input.pdf"
+	outputStem      = "page"
 )
 
 // MonoPage holds a 1-bit-per-pixel rasterized page (MSB-first, 0=white, 1=black).
@@ -31,6 +41,114 @@ type MonoPage struct {
 // PreviewPNG renders the first page of pdfBytes as a PNG image using pdftoppm.
 func PreviewPNG(ctx context.Context, pdfBytes []byte) ([]byte, error) {
 	return RenderPagePNG(ctx, pdfBytes, 1, previewDPI)
+}
+
+// PreviewAllPagesPNG renders every page of pdfBytes as a PNG preview.
+// For single-page PDFs it returns page 1 directly; for multi-page PDFs it stitches all pages into a grid PNG.
+func PreviewAllPagesPNG(ctx context.Context, pdfBytes []byte) ([]byte, error) {
+	if len(pdfBytes) == 0 {
+		return nil, errors.New("empty PDF input")
+	}
+
+	tmpDir, err := os.MkdirTemp("", "printbot-preview-all-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	inPath := filepath.Join(tmpDir, inputName)
+	if err := os.WriteFile(inPath, pdfBytes, 0o600); err != nil {
+		return nil, fmt.Errorf("write temp PDF: %w", err)
+	}
+
+	outPrefix := filepath.Join(tmpDir, outputStem)
+	if err := runPDFToPPM(ctx, "-png", "-r", strconv.Itoa(previewDPI), "-forcenum", inPath, outPrefix); err != nil {
+		return nil, err
+	}
+
+	matches, err := filepath.Glob(filepath.Join(tmpDir, outputStem+"-*.png"))
+	if err != nil {
+		return nil, fmt.Errorf("glob rendered PNG pages: %w", err)
+	}
+	if len(matches) == 0 {
+		return nil, errors.New("pdftoppm produced no PNG pages")
+	}
+
+	sortByPageNumber(matches, ".png")
+	if len(matches) == 1 {
+		pngBytes, err := os.ReadFile(matches[0])
+		if err != nil {
+			return nil, fmt.Errorf("read rendered PNG: %w", err)
+		}
+		return pngBytes, nil
+	}
+
+	imgs := make([]image.Image, 0, len(matches))
+	for _, p := range matches {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", filepath.Base(p), err)
+		}
+		img, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			return nil, fmt.Errorf("decode %s: %w", filepath.Base(p), err)
+		}
+		imgs = append(imgs, img)
+	}
+
+	stitched := stitchPageGrid(imgs)
+	var out bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&out, stitched); err != nil {
+		return nil, fmt.Errorf("encode stitched PNG: %w", err)
+	}
+	return out.Bytes(), nil
+}
+
+func stitchPageGrid(imgs []image.Image) image.Image {
+	cols := int(math.Ceil(math.Sqrt(float64(len(imgs)))))
+	rows := (len(imgs) + cols - 1) / cols
+
+	var cellW, cellH int
+	for _, img := range imgs {
+		b := img.Bounds()
+		if b.Dx() > cellW {
+			cellW = b.Dx()
+		}
+		if b.Dy() > cellH {
+			cellH = b.Dy()
+		}
+	}
+
+	totalW := cols*cellW + (cols+1)*gridPaddingPx
+	totalH := rows*cellH + (rows+1)*gridPaddingPx
+
+	canvas := image.NewRGBA(image.Rect(0, 0, totalW, totalH))
+	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(color.RGBA{R: 248, G: 248, B: 248, A: 255}), image.Point{}, draw.Src)
+
+	borderColor := image.NewUniform(color.RGBA{R: 180, G: 180, B: 180, A: 255})
+	for idx, img := range imgs {
+		r := idx / cols
+		c := idx % cols
+		b := img.Bounds()
+		x0 := gridPaddingPx + c*(cellW+gridPaddingPx) + (cellW-b.Dx())/2
+		y0 := gridPaddingPx + r*(cellH+gridPaddingPx) + (cellH-b.Dy())/2
+
+		pageRect := image.Rect(x0, y0, x0+b.Dx(), y0+b.Dy())
+		borderRect := image.Rect(x0-gridBorderPx, y0-gridBorderPx, x0+b.Dx()+gridBorderPx, y0+b.Dy()+gridBorderPx)
+		draw.Draw(canvas, borderRect, borderColor, image.Point{}, draw.Src)
+		draw.Draw(canvas, pageRect, img, b.Min, draw.Src)
+	}
+
+	if totalW+totalH > maxTelegramSum {
+		scale := float64(maxTelegramSum) / float64(totalW+totalH)
+		newW := max(1, int(math.Floor(float64(totalW)*scale)))
+		newH := max(1, int(math.Floor(float64(totalH)*scale)))
+		scaled := image.NewRGBA(image.Rect(0, 0, newW, newH))
+		xdraw.BiLinear.Scale(scaled, scaled.Bounds(), canvas, canvas.Bounds(), xdraw.Over, nil)
+		return scaled
+	}
+	return canvas
 }
 
 // RenderPagePNG renders a 1-based page of pdfBytes as a PNG image at the given DPI using pdftoppm.
@@ -99,7 +217,7 @@ func RasterizeMono600(ctx context.Context, pdfBytes []byte) ([]MonoPage, error) 
 		return nil, errors.New("pdftoppm produced no PBM pages")
 	}
 
-	sortByPageNumber(matches)
+	sortByPageNumber(matches, ".pbm")
 
 	pages := make([]MonoPage, 0, len(matches))
 	for _, pbmPath := range matches {
@@ -130,15 +248,15 @@ func runPDFToPPM(ctx context.Context, args ...string) error {
 	return nil
 }
 
-func sortByPageNumber(paths []string) {
+func sortByPageNumber(paths []string, ext string) {
 	sort.Slice(paths, func(i, j int) bool {
-		return pageNumFromPath(paths[i]) < pageNumFromPath(paths[j])
+		return pageNumFromPath(paths[i], ext) < pageNumFromPath(paths[j], ext)
 	})
 }
 
-func pageNumFromPath(p string) int {
+func pageNumFromPath(p, ext string) int {
 	base := filepath.Base(p)
-	base = strings.TrimSuffix(base, ".pbm")
+	base = strings.TrimSuffix(base, ext)
 	idx := strings.LastIndexByte(base, '-')
 	if idx < 0 {
 		return 0

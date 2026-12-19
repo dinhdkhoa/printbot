@@ -812,3 +812,135 @@ func TestGuessImageMode(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildLabelSheets_SixLabelsTwoSheets(t *testing.T) {
+	ctx := context.Background()
+	raw := singleA4RectPDF(30, 30, 80, 110)
+	lbl, err := layout.PrepareLabel(ctx, raw)
+	if err != nil {
+		t.Fatalf("PrepareLabel: %v", err)
+	}
+
+	sheetPDF, err := layout.BuildLabelSheets([]layout.PreparedLabel{lbl, lbl, lbl, lbl, lbl, lbl})
+	if err != nil {
+		t.Fatalf("BuildLabelSheets(6): %v", err)
+	}
+	conf := model.NewDefaultConfiguration()
+	conf.ValidationMode = model.ValidationRelaxed
+	cnt, err := api.PageCount(bytes.NewReader(sheetPDF), conf)
+	if err != nil {
+		t.Fatalf("PageCount: %v", err)
+	}
+	if cnt != 2 {
+		t.Fatalf("expected 2 sheets for 6 labels, got %d", cnt)
+	}
+
+	// Sheet 1: all 4 quarters (TL, TR, BL, BR) must have ink.
+	p1PNG, err := render.RenderPagePNG(ctx, sheetPDF, 1, 150)
+	if err != nil {
+		t.Fatalf("RenderPagePNG(page 1): %v", err)
+	}
+	p1 := decodePNG(t, p1PNG)
+	b1 := p1.Bounds()
+	mx1, my1 := b1.Dx()/2, b1.Dy()/2
+	for _, q := range []struct {
+		name           string
+		x0, y0, x1, y1 int
+	}{
+		{"TL", 0, 0, mx1 - 4, my1 - 4},
+		{"TR", mx1 + 4, 0, b1.Dx(), my1 - 4},
+		{"BL", 0, my1 + 4, mx1 - 4, b1.Dy()},
+		{"BR", mx1 + 4, my1 + 4, b1.Dx(), b1.Dy()},
+	} {
+		if _, ok := bboxInSubrect(p1, q.x0, q.y0, q.x1, q.y1); !ok {
+			t.Errorf("expected label ink in %s quarter on sheet 1", q.name)
+		}
+	}
+
+	// Sheet 2: TL and TR must have ink; BL and BR must be blank.
+	p2PNG, err := render.RenderPagePNG(ctx, sheetPDF, 2, 150)
+	if err != nil {
+		t.Fatalf("RenderPagePNG(page 2): %v", err)
+	}
+	p2 := decodePNG(t, p2PNG)
+	b2 := p2.Bounds()
+	mx2, my2 := b2.Dx()/2, b2.Dy()/2
+	if _, ok := bboxInSubrect(p2, 0, 0, mx2-4, my2-4); !ok {
+		t.Error("expected label ink in TL quarter on sheet 2")
+	}
+	if _, ok := bboxInSubrect(p2, mx2+4, 0, b2.Dx(), my2-4); !ok {
+		t.Error("expected label ink in TR quarter on sheet 2")
+	}
+	if _, ok := bboxInSubrect(p2, 0, my2+4, mx2-4, b2.Dy()); ok {
+		t.Error("unexpected ink in BL quarter on sheet 2")
+	}
+	if _, ok := bboxInSubrect(p2, mx2+4, my2+4, b2.Dx(), b2.Dy()); ok {
+		t.Error("unexpected ink in BR quarter on sheet 2")
+	}
+}
+
+func TestMergePDFs(t *testing.T) {
+	ctx := context.Background()
+
+	// Empty input should fail.
+	if _, err := layout.MergePDFs(nil); err == nil {
+		t.Fatal("expected error for empty MergePDFs")
+	}
+
+	// Distinct ink positions on 3 PDFs so we verify exact page order after merge.
+	p1 := singleA4RectPDF(20, 220, 40, 40)  // top-left on page 1
+	p2 := singleA4RectPDF(140, 220, 40, 40) // top-right on page 2
+	imgPDF, err := layout.ImageToA4PDF(encodePNGWithRect(t, 400, 600, image.Rect(150, 450, 250, 560), 0))
+	if err != nil {
+		t.Fatalf("ImageToA4PDF: %v", err)
+	}
+
+	merged, err := layout.MergePDFs([][]byte{p1, p2, imgPDF})
+	if err != nil {
+		t.Fatalf("MergePDFs: %v", err)
+	}
+
+	conf := model.NewDefaultConfiguration()
+	conf.ValidationMode = model.ValidationRelaxed
+	cnt, err := api.PageCount(bytes.NewReader(merged), conf)
+	if err != nil {
+		t.Fatalf("PageCount: %v", err)
+	}
+	if cnt != 3 {
+		t.Fatalf("expected 3 merged pages, got %d", cnt)
+	}
+
+	// Verify page 1 has ink on left side only, page 2 on right side only, page 3 has ink in bottom half.
+	png1, err := render.RenderPagePNG(ctx, merged, 1, 150)
+	if err != nil {
+		t.Fatalf("RenderPagePNG(1): %v", err)
+	}
+	img1 := decodePNG(t, png1)
+	if _, ok := bboxInSubrect(img1, 0, 0, img1.Bounds().Dx()/2-4, img1.Bounds().Dy()/2); !ok {
+		t.Error("expected page 1 ink in top-left")
+	}
+	if _, ok := bboxInSubrect(img1, img1.Bounds().Dx()/2+4, 0, img1.Bounds().Dx(), img1.Bounds().Dy()/2); ok {
+		t.Error("unexpected ink in top-right of page 1 (ordering mismatch)")
+	}
+
+	png2, err := render.RenderPagePNG(ctx, merged, 2, 150)
+	if err != nil {
+		t.Fatalf("RenderPagePNG(2): %v", err)
+	}
+	img2 := decodePNG(t, png2)
+	if _, ok := bboxInSubrect(img2, img2.Bounds().Dx()/2+4, 0, img2.Bounds().Dx(), img2.Bounds().Dy()/2); !ok {
+		t.Error("expected page 2 ink in top-right")
+	}
+	if _, ok := bboxInSubrect(img2, 0, 0, img2.Bounds().Dx()/2-4, img2.Bounds().Dy()/2); ok {
+		t.Error("unexpected ink in top-left of page 2 (ordering mismatch)")
+	}
+
+	png3, err := render.RenderPagePNG(ctx, merged, 3, 150)
+	if err != nil {
+		t.Fatalf("RenderPagePNG(3): %v", err)
+	}
+	img3 := decodePNG(t, png3)
+	if _, ok := bboxInSubrect(img3, 0, img3.Bounds().Dy()/2, img3.Bounds().Dx(), img3.Bounds().Dy()); !ok {
+		t.Error("expected page 3 (image PDF) ink in lower half")
+	}
+}

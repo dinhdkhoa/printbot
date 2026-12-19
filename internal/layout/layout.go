@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"math"
 	"strconv"
 
@@ -100,24 +101,81 @@ func DetectContentBBox(img image.Image) (image.Rectangle, bool) {
 	minX, minY := b.Max.X, b.Max.Y
 	maxX, maxY := b.Min.X-1, b.Min.Y-1
 
-	for y := b.Min.Y; y < b.Max.Y; y++ {
-		for x := b.Min.X; x < b.Max.X; x++ {
-			if isInkPixel(img.At(x, y)) {
-				if x < minX {
-					minX = x
+	update := func(x, y int) {
+		if x < minX {
+			minX = x
+		}
+		if x > maxX {
+			maxX = x
+		}
+		if y < minY {
+			minY = y
+		}
+		if y > maxY {
+			maxY = y
+		}
+	}
+
+	switch src := img.(type) {
+	case *image.NRGBA:
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			row := src.Pix[(y-src.Rect.Min.Y)*src.Stride:]
+			for x := b.Min.X; x < b.Max.X; x++ {
+				off := (x - src.Rect.Min.X) * 4
+				a := row[off+3]
+				if a == 0 {
+					continue
 				}
-				if x > maxX {
-					maxX = x
+				if a == 255 {
+					if row[off] < inkThreshold8 || row[off+1] < inkThreshold8 || row[off+2] < inkThreshold8 {
+						update(x, y)
+					}
+					continue
 				}
-				if y < minY {
-					minY = y
+				if isInkPixel(src.NRGBAAt(x, y)) {
+					update(x, y)
 				}
-				if y > maxY {
-					maxY = y
+			}
+		}
+	case *image.RGBA:
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			row := src.Pix[(y-src.Rect.Min.Y)*src.Stride:]
+			for x := b.Min.X; x < b.Max.X; x++ {
+				off := (x - src.Rect.Min.X) * 4
+				a := row[off+3]
+				if a == 0 {
+					continue
+				}
+				if a == 255 {
+					if row[off] < inkThreshold8 || row[off+1] < inkThreshold8 || row[off+2] < inkThreshold8 {
+						update(x, y)
+					}
+					continue
+				}
+				if isInkPixel(src.RGBAAt(x, y)) {
+					update(x, y)
+				}
+			}
+		}
+	case *image.Gray:
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			row := src.Pix[(y-src.Rect.Min.Y)*src.Stride:]
+			for x := b.Min.X; x < b.Max.X; x++ {
+				if row[x-src.Rect.Min.X] < inkThreshold8 {
+					update(x, y)
+				}
+			}
+		}
+	default:
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				if isInkPixel(img.At(x, y)) {
+					update(x, y)
 				}
 			}
 		}
 	}
+
 	if maxX < minX || maxY < minY {
 		return image.Rectangle{}, false
 	}
@@ -274,6 +332,16 @@ func LayoutQuarterLabel(ctx context.Context, pdfBytes []byte) ([]byte, error) {
 
 // LayoutQuarterLabelWithPNG performs LayoutQuarterLabel reusing an already-rendered page-1 PNG if non-empty.
 func LayoutQuarterLabelWithPNG(ctx context.Context, pdfBytes, page1PNG []byte) ([]byte, error) {
+	labels, err := PrepareLabelPages(ctx, pdfBytes, page1PNG)
+	if err != nil {
+		return nil, err
+	}
+	return BuildLabelSheets(labels)
+}
+
+// PrepareLabelPages crops every page of pdfBytes into PreparedLabel items in page order.
+// If page1PNG is non-empty, it is reused for page 1.
+func PrepareLabelPages(ctx context.Context, pdfBytes, page1PNG []byte) ([]PreparedLabel, error) {
 	pages, err := readPageInfo(pdfBytes)
 	if err != nil {
 		return nil, err
@@ -290,7 +358,34 @@ func LayoutQuarterLabelWithPNG(ctx context.Context, pdfBytes, page1PNG []byte) (
 		}
 		labels = append(labels, lbl)
 	}
-	return BuildLabelSheets(labels)
+	return labels, nil
+}
+
+// MergePDFs concatenates multiple PDF byte slices in order into a single PDF.
+func MergePDFs(pdfs [][]byte) ([]byte, error) {
+	if len(pdfs) == 0 {
+		return nil, errors.New("no PDFs to merge")
+	}
+	for i, p := range pdfs {
+		if len(p) == 0 {
+			return nil, fmt.Errorf("empty PDF at index %d", i)
+		}
+	}
+	if len(pdfs) == 1 {
+		out := make([]byte, len(pdfs[0]))
+		copy(out, pdfs[0])
+		return out, nil
+	}
+
+	readers := make([]io.ReadSeeker, len(pdfs))
+	for i, p := range pdfs {
+		readers[i] = bytes.NewReader(p)
+	}
+	var out bytes.Buffer
+	if err := api.MergeRaw(readers, &out, false, newPDFConfig()); err != nil {
+		return nil, fmt.Errorf("merge PDFs: %w", err)
+	}
+	return out.Bytes(), nil
 }
 
 // BuildLabelSheets packs prepared labels into plain A4 sheets (up to 4 per sheet in TL/TR/BL/BR order)

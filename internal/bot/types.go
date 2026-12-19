@@ -37,6 +37,7 @@ type Message struct {
 	Chat           Chat        `json:"chat"`
 	Text           string      `json:"text"`
 	Caption        string      `json:"caption"`
+	MediaGroupID   string      `json:"media_group_id"`
 	Document       *Document   `json:"document"`
 	Photo          []PhotoSize `json:"photo"`
 	ReplyToMessage *Message    `json:"reply_to_message"`

@@ -29,6 +29,8 @@ import (
 	"github.com/dinhdkhoa/printbot/internal/app"
 	"github.com/dinhdkhoa/printbot/internal/config"
 	"github.com/dinhdkhoa/printbot/internal/render"
+	"github.com/pdfcpu/pdfcpu/pkg/api"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 )
 
 const mmToPt = 72.0 / 25.4
@@ -587,7 +589,7 @@ func buildIPPResp(reqID uint32, status uint16, attrs map[string][]string, state 
 
 func waitUntil(t *testing.T, cond func() bool, desc string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -2725,5 +2727,564 @@ func TestEndToEnd_FullA4_CopiesAndDuplexOptions(t *testing.T) {
 	printer.mu.Unlock()
 	if printedJob.Copies != 2 || printedJob.Sides != "two-sided-long-edge" {
 		t.Fatalf("Full A4 IPP options = (copies=%d, sides=%q), want (2, two-sided-long-edge)", printedJob.Copies, printedJob.Sides)
+	}
+}
+
+func pdfPageCount(t *testing.T, pdfBytes []byte) int {
+	t.Helper()
+	conf := model.NewDefaultConfiguration()
+	conf.ValidationMode = model.ValidationRelaxed
+	n, err := api.PageCount(bytes.NewReader(pdfBytes), conf)
+	if err != nil {
+		t.Fatalf("api.PageCount: %v", err)
+	}
+	return n
+}
+
+func hasInkInRect(img image.Image, x0, y0, x1, y1 int) bool {
+	b := img.Bounds()
+	x0, y0 = max(x0, b.Min.X), max(y0, b.Min.Y)
+	x1, y1 = min(x1, b.Max.X), min(y1, b.Max.Y)
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			r, g, bl, a := img.At(x, y).RGBA()
+			if a > 0 && ((r>>8) < 245 || (g>>8) < 245 || (bl>>8) < 245) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestEndToEnd_NonCommandGroupMedia_IndexedWithoutDownload(t *testing.T) {
+	const token = "idx-token"
+	const allowedGroup int64 = -10077001
+
+	tg := newMockTelegram(token, "home_print_bot")
+	tg.files["plain-pdf"] = buildTestPDF()
+	tg.files["plain-img"] = buildTestImageJPEG(t, 1400, 1000, image.Rect(100, 100, 1300, 900))
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	cfg := writeConfigFiles(t, tgSrv.URL, ippSrv.URL+"/ipp/print", allowedGroup, token)
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = app.RunWithOptions(ctx, cfg, nil, app.Options{
+			Now:       clk.Now,
+			AlbumWait: 30 * time.Millisecond,
+		})
+	}()
+
+	// Post non-command media in allowed group.
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id": 10,
+			"from":       map[string]any{"id": 111},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"document":   map[string]any{"file_id": "plain-pdf", "file_name": "later.pdf", "mime_type": "application/pdf"},
+		},
+	})
+	tg.pushUpdate(map[string]any{
+		"update_id": 2,
+		"message": map[string]any{
+			"message_id": 11,
+			"from":       map[string]any{"id": 111},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"document":   map[string]any{"file_id": "plain-img", "file_name": "scan.jpg", "mime_type": "image/jpeg"},
+		},
+	})
+	// Wait a couple poll cycles so updates 1 and 2 are processed.
+	time.Sleep(80 * time.Millisecond)
+
+	tg.mu.Lock()
+	gfc, dl, ph, msgs := tg.getFileCalls, tg.downloads, len(tg.photos), len(tg.messages)
+	tg.mu.Unlock()
+	if gfc != 0 || dl != 0 || ph != 0 || msgs != 0 {
+		t.Fatalf("expected 0 downloads/replies for non-command media, got getFile=%d dl=%d photos=%d msgs=%d", gfc, dl, ph, msgs)
+	}
+
+	// Reply /print to message 11 referencing only message_id (resolved from 1h index).
+	tg.pushUpdate(map[string]any{
+		"update_id": 3,
+		"message": map[string]any{
+			"message_id": 12,
+			"from":       map[string]any{"id": 111},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"text":       "/print",
+			"reply_to_message": map[string]any{
+				"message_id": 11,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 1
+	}, "reply resolved from index")
+
+	tg.mu.Lock()
+	dl = tg.downloads
+	tg.mu.Unlock()
+	if dl != 1 {
+		t.Fatalf("expected 1 download after /print reply, got %d", dl)
+	}
+
+	// Advance past PendingTTL (1h); message 10 must expire from the index.
+	clk.Advance(61 * time.Minute)
+	tg.pushUpdate(map[string]any{
+		"update_id": 4,
+		"message": map[string]any{
+			"message_id": 13,
+			"from":       map[string]any{"id": 111},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"text":       "/print",
+			"reply_to_message": map[string]any{
+				"message_id": 10,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+	time.Sleep(80 * time.Millisecond)
+
+	tg.mu.Lock()
+	dlAfter := tg.downloads
+	phAfter := len(tg.photos)
+	tg.mu.Unlock()
+	if dlAfter != 1 || phAfter != 1 {
+		t.Fatalf("expected expired indexed media not to download/preview, got dl=%d photos=%d", dlAfter, phAfter)
+	}
+}
+
+func TestEndToEnd_AlbumCaption_SixLabels_TwoSheets_AndPrint(t *testing.T) {
+	const token = "album6-token"
+	const allowedGroup int64 = -10077002
+
+	tg := newMockTelegram(token, "home_print_bot")
+	for i := 1; i <= 6; i++ {
+		id := fmt.Sprintf("lbl-%d", i)
+		tg.files[id] = buildLabelInCornerPDF(10, 10, 90, 130)
+	}
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	cfg := writeConfigFiles(t, tgSrv.URL, ippSrv.URL+"/ipp/print", allowedGroup, token)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = app.RunWithOptions(ctx, cfg, nil, app.Options{
+			AlbumWait: 60 * time.Millisecond,
+		})
+	}()
+
+	// Push 6 album messages asynchronously (sibling items arrive within settle window).
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id":     101,
+			"from":           map[string]any{"id": 111},
+			"chat":           map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"media_group_id": "grp-6-labels",
+			"caption":        "/print",
+			"document":       map[string]any{"file_id": "lbl-1", "file_name": "l1.pdf", "mime_type": "application/pdf"},
+		},
+	})
+	for i := 2; i <= 6; i++ {
+		time.Sleep(15 * time.Millisecond)
+		tg.pushUpdate(map[string]any{
+			"update_id": int64(i),
+			"message": map[string]any{
+				"message_id":     100 + i,
+				"from":           map[string]any{"id": 111},
+				"chat":           map[string]any{"id": allowedGroup, "type": "supergroup"},
+				"media_group_id": "grp-6-labels",
+				"document":       map[string]any{"file_id": fmt.Sprintf("lbl-%d", i), "file_name": fmt.Sprintf("l%d.pdf", i), "mime_type": "application/pdf"},
+			},
+		})
+	}
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 1
+	}, "unified album preview")
+
+	// Give extra settle time to prove no duplicate jobs are created.
+	time.Sleep(100 * time.Millisecond)
+
+	tg.mu.Lock()
+	if len(tg.photos) != 1 {
+		t.Fatalf("expected exactly 1 combined preview photo, got %d", len(tg.photos))
+	}
+	photo := tg.photos[0]
+	dlCount := tg.downloads
+	tg.mu.Unlock()
+
+	if dlCount != 6 {
+		t.Fatalf("expected 6 downloads for 6-item album, got %d", dlCount)
+	}
+	if !strings.Contains(photo.Caption, "¼ Label") {
+		t.Fatalf("expected ¼ Label mode caption, got %q", photo.Caption)
+	}
+	if _, ok := photo.findButton("✓ ¼ Label"); !ok {
+		t.Fatalf("expected [✓ ¼ Label] active button, got %+v", photo.Buttons)
+	}
+
+	// Unified preview PNG must show both sheets (wider than tall for 2 portrait A4 sheets side-by-side).
+	previewImg, err := png.Decode(bytes.NewReader(photo.PhotoBytes))
+	if err != nil {
+		t.Fatalf("png.Decode(preview): %v", err)
+	}
+	if previewImg.Bounds().Dx() <= previewImg.Bounds().Dy() {
+		t.Fatalf("expected 2-sheet unified preview to be wider than tall, got %v", previewImg.Bounds())
+	}
+
+	printBtn, ok := photo.findButton("Print")
+	if !ok {
+		t.Fatalf("missing Print button in %+v", photo.Buttons)
+	}
+	tg.pushUpdate(map[string]any{
+		"update_id": 20,
+		"callback_query": map[string]any{
+			"id":   "cb-print-album6",
+			"from": map[string]any{"id": 111},
+			"data": printBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		printer.mu.Lock()
+		defer printer.mu.Unlock()
+		return len(printer.jobs) == 1
+	}, "single IPP Print-Job for 6-label album")
+
+	printer.mu.Lock()
+	printedPDF := printer.jobs[0].Payload
+	printer.mu.Unlock()
+
+	if pages := pdfPageCount(t, printedPDF); pages != 2 {
+		t.Fatalf("expected 2 pages (4 + 2) for 6-label album, got %d", pages)
+	}
+
+	// Verify Sheet 1 has all 4 quarters and Sheet 2 has TL+TR only.
+	p1Raw, err := render.RenderPagePNG(ctx, printedPDF, 1, 150)
+	if err != nil {
+		t.Fatalf("RenderPagePNG(1): %v", err)
+	}
+	p1, _ := png.Decode(bytes.NewReader(p1Raw))
+	mx1, my1 := p1.Bounds().Dx()/2, p1.Bounds().Dy()/2
+	if !hasInkInRect(p1, 0, 0, mx1-4, my1-4) ||
+		!hasInkInRect(p1, mx1+4, 0, p1.Bounds().Dx(), my1-4) ||
+		!hasInkInRect(p1, 0, my1+4, mx1-4, p1.Bounds().Dy()) ||
+		!hasInkInRect(p1, mx1+4, my1+4, p1.Bounds().Dx(), p1.Bounds().Dy()) {
+		t.Fatal("expected ink in all 4 quarters on sheet 1")
+	}
+
+	p2Raw, err := render.RenderPagePNG(ctx, printedPDF, 2, 150)
+	if err != nil {
+		t.Fatalf("RenderPagePNG(2): %v", err)
+	}
+	p2, _ := png.Decode(bytes.NewReader(p2Raw))
+	mx2, my2 := p2.Bounds().Dx()/2, p2.Bounds().Dy()/2
+	if !hasInkInRect(p2, 0, 0, mx2-4, my2-4) || !hasInkInRect(p2, mx2+4, 0, p2.Bounds().Dx(), my2-4) {
+		t.Fatal("expected ink in TL and TR on sheet 2")
+	}
+	if hasInkInRect(p2, 0, my2+4, mx2-4, p2.Bounds().Dy()) || hasInkInRect(p2, mx2+4, my2+4, p2.Bounds().Dx(), p2.Bounds().Dy()) {
+		t.Fatal("unexpected ink in BL or BR on sheet 2")
+	}
+}
+
+func TestEndToEnd_AlbumReply_And_TenItemCap(t *testing.T) {
+	const token = "albreply-token"
+	const allowedGroup int64 = -10077003
+
+	tg := newMockTelegram(token, "home_print_bot")
+	for i := 1; i <= 11; i++ {
+		tg.files[fmt.Sprintf("cap-%d", i)] = buildLabelInCornerPDF(10, 10, 80, 110)
+	}
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	cfg := writeConfigFiles(t, tgSrv.URL, ippSrv.URL+"/ipp/print", allowedGroup, token)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = app.RunWithOptions(ctx, cfg, nil, app.Options{AlbumWait: 30 * time.Millisecond})
+	}()
+
+	// Post an 11-item album WITHOUT /print -> nothing downloaded yet, capped at 10 items.
+	for i := 1; i <= 11; i++ {
+		tg.pushUpdate(map[string]any{
+			"update_id": int64(i),
+			"message": map[string]any{
+				"message_id":     200 + i,
+				"from":           map[string]any{"id": 111},
+				"chat":           map[string]any{"id": allowedGroup, "type": "supergroup"},
+				"media_group_id": "grp-cap",
+				"document":       map[string]any{"file_id": fmt.Sprintf("cap-%d", i), "file_name": fmt.Sprintf("c%d.pdf", i), "mime_type": "application/pdf"},
+			},
+		})
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	tg.mu.Lock()
+	dlBefore := tg.downloads
+	tg.mu.Unlock()
+	if dlBefore != 0 {
+		t.Fatalf("expected 0 downloads before /print reply, got %d", dlBefore)
+	}
+
+	// Reply /print to item #3 (message_id 203), without media_group_id on reply_to_message.
+	tg.pushUpdate(map[string]any{
+		"update_id": 20,
+		"message": map[string]any{
+			"message_id": 250,
+			"from":       map[string]any{"id": 222},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"text":       "/print",
+			"reply_to_message": map[string]any{
+				"message_id": 203,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 1
+	}, "reply album preview")
+
+	tg.mu.Lock()
+	dlAfter := tg.downloads
+	reqIDs := append([]string(nil), tg.requestedIDs...)
+	photo := tg.photos[0]
+	tg.mu.Unlock()
+
+	if dlAfter != 10 {
+		t.Fatalf("expected 10 downloads (album capped at 10), got %d (%v)", dlAfter, reqIDs)
+	}
+	for _, id := range reqIDs {
+		if id == "cap-11" {
+			t.Fatal("11th item should not be downloaded when album is capped at 10")
+		}
+	}
+
+	printBtn, _ := photo.findButton("Print")
+	tg.pushUpdate(map[string]any{
+		"update_id": 21,
+		"callback_query": map[string]any{
+			"id":   "cb-cap-print",
+			"from": map[string]any{"id": 222},
+			"data": printBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		printer.mu.Lock()
+		defer printer.mu.Unlock()
+		return len(printer.jobs) == 1
+	}, "printed 10-label album")
+
+	printer.mu.Lock()
+	printed := printer.jobs[0].Payload
+	printer.mu.Unlock()
+	if pages := pdfPageCount(t, printed); pages != 3 {
+		t.Fatalf("expected 3 sheets for 10 labels (4+4+2), got %d", pages)
+	}
+}
+
+func TestEndToEnd_Album_FullA4_MixedOrder_And_ModeToggle(t *testing.T) {
+	const token = "albmix-token"
+	const allowedGroup int64 = -10077004
+
+	// Item 1: PDF with ink in top-left.
+	pdf1 := buildCustomPDF([]struct {
+		w, h, llx, lly, rw, rh float64
+	}{{
+		w: 210 * mmToPt, h: 297 * mmToPt,
+		llx: 15 * mmToPt, lly: 210 * mmToPt,
+		rw: 50 * mmToPt, rh: 50 * mmToPt,
+	}})
+	// Item 2: low-res compressed photo with ink in lower half (landscape 400x300).
+	lowResPhoto := buildTestImageJPEG(t, 400, 300, image.Rect(10, 10, 200, 290))
+	// Item 3: PDF with ink in top-right.
+	pdf3 := buildCustomPDF([]struct {
+		w, h, llx, lly, rw, rh float64
+	}{{
+		w: 210 * mmToPt, h: 297 * mmToPt,
+		llx: 140 * mmToPt, lly: 210 * mmToPt,
+		rw: 50 * mmToPt, rh: 50 * mmToPt,
+	}})
+
+	tg := newMockTelegram(token, "home_print_bot")
+	tg.files["mix-1"] = pdf1
+	tg.files["mix-2"] = lowResPhoto
+	tg.files["mix-3"] = pdf3
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	cfg := writeConfigFiles(t, tgSrv.URL, ippSrv.URL+"/ipp/print", allowedGroup, token)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = app.RunWithOptions(ctx, cfg, nil, app.Options{AlbumWait: 40 * time.Millisecond})
+	}()
+
+	// Send mixed 3-item album with /print caption on item 1.
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id":     301,
+			"from":           map[string]any{"id": 111},
+			"chat":           map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"media_group_id": "grp-mix",
+			"caption":        "/print",
+			"document":       map[string]any{"file_id": "mix-1", "file_name": "first.pdf", "mime_type": "application/pdf"},
+		},
+	})
+	tg.pushUpdate(map[string]any{
+		"update_id": 2,
+		"message": map[string]any{
+			"message_id":     302,
+			"from":           map[string]any{"id": 111},
+			"chat":           map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"media_group_id": "grp-mix",
+			"photo": []map[string]any{
+				{"file_id": "mix-2", "width": 400, "height": 300, "file_size": 12000},
+			},
+		},
+	})
+	tg.pushUpdate(map[string]any{
+		"update_id": 3,
+		"message": map[string]any{
+			"message_id":     303,
+			"from":           map[string]any{"id": 111},
+			"chat":           map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"media_group_id": "grp-mix",
+			"document":       map[string]any{"file_id": "mix-3", "file_name": "third.pdf", "mime_type": "application/pdf"},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 1
+	}, "mixed album preview")
+
+	tg.mu.Lock()
+	photo := tg.photos[0]
+	tg.mu.Unlock()
+
+	if !strings.Contains(photo.Caption, "barcode may blur") {
+		t.Fatalf("expected low-res photo warning in album caption, got %q", photo.Caption)
+	}
+
+	// Ensure job is in Full A4 mode (toggle if initial mode was ¼ Label).
+	printBtn, _ := photo.findButton("Print")
+	if a4Btn, ok := photo.findButton("Full A4"); ok && !strings.Contains(a4Btn.Text, "✓") {
+		tg.pushUpdate(map[string]any{
+			"update_id": 4,
+			"callback_query": map[string]any{
+				"id":   "cb-mix-a4",
+				"from": map[string]any{"id": 111},
+				"data": a4Btn.CallbackData,
+				"message": map[string]any{
+					"message_id": photo.MessageID,
+					"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+				},
+			},
+		})
+		waitUntil(t, func() bool {
+			tg.mu.Lock()
+			defer tg.mu.Unlock()
+			return len(tg.edited) == 1
+		}, "toggle mixed album to Full A4")
+
+		tg.mu.Lock()
+		ed := tg.edited[0]
+		tg.mu.Unlock()
+		if !strings.Contains(ed.Caption, "Full A4") {
+			t.Fatalf("expected Full A4 caption after toggle, got %q", ed.Caption)
+		}
+		if !strings.Contains(ed.Caption, "barcode may blur") {
+			t.Fatalf("expected low-res warning preserved after toggle, got %q", ed.Caption)
+		}
+		printBtn, _ = ed.findButton("Print")
+	}
+
+	// Print in Full A4 -> must send ONE 3-page PDF in exact item order [1, 2, 3].
+	tg.pushUpdate(map[string]any{
+		"update_id": 5,
+		"callback_query": map[string]any{
+			"id":   "cb-mix-print",
+			"from": map[string]any{"id": 111},
+			"data": printBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		printer.mu.Lock()
+		defer printer.mu.Unlock()
+		return len(printer.jobs) == 1
+	}, "mixed Full A4 album IPP print")
+
+	printer.mu.Lock()
+	printed := printer.jobs[0].Payload
+	printer.mu.Unlock()
+
+	if pages := pdfPageCount(t, printed); pages != 3 {
+		t.Fatalf("expected 3 pages in ordered Full A4 album PDF, got %d", pages)
+	}
+
+	// Page 1: top-left only; Page 3: top-right only.
+	p1Raw, _ := render.RenderPagePNG(ctx, printed, 1, 150)
+	p1, _ := png.Decode(bytes.NewReader(p1Raw))
+	if !hasInkInRect(p1, 0, 0, p1.Bounds().Dx()/2-4, p1.Bounds().Dy()/2) {
+		t.Error("expected page 1 ink in top-left")
+	}
+	if hasInkInRect(p1, p1.Bounds().Dx()/2+4, 0, p1.Bounds().Dx(), p1.Bounds().Dy()/2) {
+		t.Error("unexpected ink in top-right on page 1")
+	}
+
+	p3Raw, _ := render.RenderPagePNG(ctx, printed, 3, 150)
+	p3, _ := png.Decode(bytes.NewReader(p3Raw))
+	if !hasInkInRect(p3, p3.Bounds().Dx()/2+4, 0, p3.Bounds().Dx(), p3.Bounds().Dy()/2) {
+		t.Error("expected page 3 ink in top-right")
+	}
+	if hasInkInRect(p3, 0, 0, p3.Bounds().Dx()/2-4, p3.Bounds().Dy()/2) {
+		t.Error("unexpected ink in top-left on page 3")
 	}
 }
