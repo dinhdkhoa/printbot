@@ -6,48 +6,131 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/dinhdkhoa/printbot/internal/app"
 	"github.com/dinhdkhoa/printbot/internal/config"
+	"github.com/dinhdkhoa/printbot/internal/render"
 )
 
+const mmToPt = 72.0 / 25.4
+
 func buildTestPDF() []byte {
+	return buildFullA4TestPDF(1)
+}
+
+func buildFullA4TestPDF(pages int) []byte {
+	var specs []struct {
+		w, h, llx, lly, rw, rh float64
+	}
+	for i := 0; i < pages; i++ {
+		specs = append(specs, struct {
+			w, h, llx, lly, rw, rh float64
+		}{
+			w: 210 * mmToPt, h: 297 * mmToPt,
+			llx: 20 * mmToPt, lly: 30 * mmToPt,
+			rw: 170 * mmToPt, rh: 240 * mmToPt,
+		})
+	}
+	return buildCustomPDF(specs)
+}
+
+func buildLabelInCornerPDF(llxMM, llyMM, wMM, hMM float64) []byte {
+	return buildCustomPDF([]struct {
+		w, h, llx, lly, rw, rh float64
+	}{{
+		w: 210 * mmToPt, h: 297 * mmToPt,
+		llx: llxMM * mmToPt, lly: llyMM * mmToPt,
+		rw: wMM * mmToPt, rh: hMM * mmToPt,
+	}})
+}
+
+func buildCustomPDF(pages []struct {
+	w, h, llx, lly, rw, rh float64
+}) []byte {
 	var buf bytes.Buffer
 	buf.WriteString("%PDF-1.4\n")
-	offsets := make([]int, 0, 4)
+	offsets := make([]int, 0, 2+len(pages)*2)
 	w := func(id int, body string) {
 		offsets = append(offsets, buf.Len())
 		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", id, body)
 	}
 	w(1, "<< /Type /Catalog /Pages 2 0 R >>")
-	w(2, "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>")
-	w(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>")
-	stream := "0 0 0 rg 100 650 200 60 re f\n"
-	w(4, fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(stream), stream))
+	var kids bytes.Buffer
+	for i := range pages {
+		fmt.Fprintf(&kids, "%d 0 R ", 3+i*2)
+	}
+	w(2, fmt.Sprintf("<< /Type /Pages /Kids [ %s] /Count %d >>", kids.String(), len(pages)))
+	for i, p := range pages {
+		pageID := 3 + i*2
+		contentID := pageID + 1
+		w(pageID, fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R >>", p.w, p.h, contentID))
+		stream := fmt.Sprintf("0 0 0 rg %.2f %.2f %.2f %.2f re f\n", p.llx, p.lly, p.rw, p.rh)
+		w(contentID, fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(stream), stream))
+	}
 	xref := buf.Len()
-	fmt.Fprintf(&buf, "xref\n0 5\n0000000000 65535 f \n")
+	total := 1 + len(offsets)
+	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", total)
 	for _, off := range offsets {
 		fmt.Fprintf(&buf, "%010d 00000 n \n", off)
 	}
-	fmt.Fprintf(&buf, "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", total, xref)
 	return buf.Bytes()
 }
 
+type inlineButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data"`
+}
+
 type sentPhoto struct {
+	MessageID    int
 	ChatID       string
 	ReplyToMsgID string
 	Caption      string
 	PhotoBytes   []byte
-	CallbackData string
+	Buttons      [][]inlineButton
+}
+
+func (p sentPhoto) findButton(substr string) (inlineButton, bool) {
+	for _, row := range p.Buttons {
+		for _, btn := range row {
+			if strings.Contains(btn.Text, substr) {
+				return btn, true
+			}
+		}
+	}
+	return inlineButton{}, false
+}
+
+type editedMedia struct {
+	ChatID     string
+	MessageID  string
+	Caption    string
+	PhotoBytes []byte
+	Buttons    [][]inlineButton
+}
+
+func (e editedMedia) findButton(substr string) (inlineButton, bool) {
+	for _, row := range e.Buttons {
+		for _, btn := range row {
+			if strings.Contains(btn.Text, substr) {
+				return btn, true
+			}
+		}
+	}
+	return inlineButton{}, false
 }
 
 type sentMessage struct {
@@ -71,6 +154,7 @@ type mockTelegram struct {
 	getFileCalls int
 	downloads    int
 	photos       []sentPhoto
+	edited       []editedMedia
 	messages     []sentMessage
 	callbacks    []answeredCB
 	failGetMe    bool
@@ -176,29 +260,66 @@ func (m *mockTelegram) handler() http.Handler {
 			_ = f.Close()
 
 			var markup struct {
-				InlineKeyboard [][]struct {
-					Text         string `json:"text"`
-					CallbackData string `json:"callback_data"`
-				} `json:"inline_keyboard"`
+				InlineKeyboard [][]inlineButton `json:"inline_keyboard"`
 			}
 			_ = json.Unmarshal([]byte(r.FormValue("reply_markup")), &markup)
-			cbData := ""
-			if len(markup.InlineKeyboard) > 0 && len(markup.InlineKeyboard[0]) > 0 {
-				cbData = markup.InlineKeyboard[0][0].CallbackData
-			}
 
 			m.mu.Lock()
 			m.nextMsgID++
 			msgID := m.nextMsgID
 			m.photos = append(m.photos, sentPhoto{
+				MessageID:    msgID,
 				ChatID:       r.FormValue("chat_id"),
 				ReplyToMsgID: r.FormValue("reply_to_message_id"),
 				Caption:      r.FormValue("caption"),
 				PhotoBytes:   photoBytes,
-				CallbackData: cbData,
+				Buttons:      markup.InlineKeyboard,
 			})
 			m.mu.Unlock()
 			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, msgID)
+
+		case "editMessageMedia":
+			if err := r.ParseMultipartForm(32 << 20); err != nil {
+				tErr(w, err)
+				return
+			}
+			var mediaObj struct {
+				Type    string `json:"type"`
+				Media   string `json:"media"`
+				Caption string `json:"caption"`
+			}
+			if err := json.Unmarshal([]byte(r.FormValue("media")), &mediaObj); err != nil {
+				tErr(w, err)
+				return
+			}
+			if !strings.HasPrefix(mediaObj.Media, "attach://") {
+				tErr(w, fmt.Errorf("expected attach:// media field, got %q", mediaObj.Media))
+				return
+			}
+			fieldName := strings.TrimPrefix(mediaObj.Media, "attach://")
+			f, _, err := r.FormFile(fieldName)
+			if err != nil {
+				tErr(w, err)
+				return
+			}
+			photoBytes, _ := io.ReadAll(f)
+			_ = f.Close()
+
+			var markup struct {
+				InlineKeyboard [][]inlineButton `json:"inline_keyboard"`
+			}
+			_ = json.Unmarshal([]byte(r.FormValue("reply_markup")), &markup)
+
+			m.mu.Lock()
+			m.edited = append(m.edited, editedMedia{
+				ChatID:     r.FormValue("chat_id"),
+				MessageID:  r.FormValue("message_id"),
+				Caption:    mediaObj.Caption,
+				PhotoBytes: photoBytes,
+				Buttons:    markup.InlineKeyboard,
+			})
+			m.mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%s}}`, r.FormValue("message_id"))
 
 		case "sendMessage":
 			var msg sentMessage
@@ -474,8 +595,15 @@ func TestEndToEnd_PrintCaption_PDFPrinter_AndFiltering(t *testing.T) {
 	photo := tg.photos[0]
 	tg.mu.Unlock()
 
-	if photo.CallbackData == "" {
-		t.Fatal("expected inline Print button callback_data")
+	printBtn, ok := photo.findButton("Print")
+	if !ok || printBtn.CallbackData == "" {
+		t.Fatalf("expected inline Print button, got %+v", photo.Buttons)
+	}
+	if _, ok := photo.findButton("✓ Full A4"); !ok {
+		t.Fatalf("expected full A4 document to default to [✓ Full A4], got %+v", photo.Buttons)
+	}
+	if _, ok := photo.findButton("¼ Label"); !ok {
+		t.Fatalf("expected [¼ Label] toggle button, got %+v", photo.Buttons)
 	}
 	if _, err := png.Decode(bytes.NewReader(photo.PhotoBytes)); err != nil {
 		t.Fatalf("preview is not valid PNG: %v", err)
@@ -487,9 +615,9 @@ func TestEndToEnd_PrintCaption_PDFPrinter_AndFiltering(t *testing.T) {
 		"callback_query": map[string]any{
 			"id":   "cb-1",
 			"from": map[string]any{"id": 111},
-			"data": photo.CallbackData,
+			"data": printBtn.CallbackData,
 			"message": map[string]any{
-				"message_id": 101,
+				"message_id": photo.MessageID,
 				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
 			},
 		},
@@ -578,17 +706,21 @@ func TestEndToEnd_PrintReply_PWGRasterPrinter(t *testing.T) {
 	}, "reply preview PNG")
 
 	tg.mu.Lock()
-	cbData := tg.photos[0].CallbackData
+	printBtn, ok := tg.photos[0].findButton("Print")
+	msgID := tg.photos[0].MessageID
 	tg.mu.Unlock()
+	if !ok {
+		t.Fatal("expected Print button")
+	}
 
 	tg.pushUpdate(map[string]any{
 		"update_id": 2,
 		"callback_query": map[string]any{
 			"id":   "cb-pwg",
 			"from": map[string]any{"id": 222},
-			"data": cbData,
+			"data": printBtn.CallbackData,
 			"message": map[string]any{
-				"message_id": 101,
+				"message_id": msgID,
 				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
 			},
 		},
@@ -663,5 +795,299 @@ func TestSelftest_SuccessAndFailures(t *testing.T) {
 	printer.mu.Unlock()
 	if _, err := app.Selftest(context.Background(), cfg, nil); err == nil {
 		t.Fatal("expected Selftest error when IPP Get-Printer-Attributes fails")
+	}
+}
+
+func assertQuarterLabelPreview(t *testing.T, pngBytes []byte, wantWMM, wantHMM float64) {
+	t.Helper()
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatalf("png.Decode: %v", err)
+	}
+	b := img.Bounds()
+	midX, midY := b.Dx()/2, b.Dy()/2
+	isInk := func(c color.Color) bool {
+		r, g, bl, a := c.RGBA()
+		return a > 0 && ((r>>8) < 245 || (g>>8) < 245 || (bl>>8) < 245)
+	}
+	minX, minY, maxX, maxY := midX-4, midY-4, -1, -1
+	for y := 0; y < midY-4; y++ {
+		for x := 0; x < midX-4; x++ {
+			if isInk(img.At(x, y)) {
+				if x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+				if y < minY {
+					minY = y
+				}
+				if y > maxY {
+					maxY = y
+				}
+			}
+		}
+	}
+	if maxX < minX || maxY < minY {
+		t.Fatal("expected label ink in top-left quarter")
+	}
+	gotWMM := float64(maxX-minX+1) / float64(b.Dx()) * 210.0
+	gotHMM := float64(maxY-minY+1) / float64(b.Dy()) * 297.0
+	if math.Abs(gotWMM-wantWMM) > 2.0 || math.Abs(gotHMM-wantHMM) > 2.0 {
+		t.Fatalf("quarter label size = %.2f x %.2f mm, want ~%.1f x %.1f mm", gotWMM, gotHMM, wantWMM, wantHMM)
+	}
+	// Confirm bottom-right unused quarter has no ink.
+	for y := midY + 5; y < b.Dy(); y++ {
+		for x := midX + 5; x < b.Dx(); x++ {
+			if isInk(img.At(x, y)) {
+				t.Fatalf("unexpected ink in unused bottom-right quarter at (%d,%d)", x, y)
+			}
+		}
+	}
+}
+
+func TestEndToEnd_LabelAutoGuess_Crop_And_Print(t *testing.T) {
+	const token = "test-token-label"
+	const allowedGroup int64 = -100555111
+
+	// Small 90x130mm label embedded in bottom-right of A4.
+	rawPDF := buildLabelInCornerPDF(110, 20, 90, 130)
+
+	tg := newMockTelegram(token, "home_print_bot")
+	tg.files["label-1"] = rawPDF
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{
+		formatsSupported: []string{"application/pdf"},
+	}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	cfg := writeConfigFiles(t, tgSrv.URL, ippSrv.URL+"/ipp/print", allowedGroup, token)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = app.Run(ctx, cfg, nil) }()
+
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id": 10,
+			"from":       map[string]any{"id": 111},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"caption":    "/print",
+			"document":   map[string]any{"file_id": "label-1", "file_name": "shopee-return.pdf", "mime_type": "application/pdf"},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 1
+	}, "label preview photo")
+
+	tg.mu.Lock()
+	photo := tg.photos[0]
+	tg.mu.Unlock()
+
+	if !strings.Contains(photo.Caption, "¼ Label") {
+		t.Fatalf("expected ¼ Label caption, got %q", photo.Caption)
+	}
+	if _, ok := photo.findButton("✓ ¼ Label"); !ok {
+		t.Fatalf("expected [✓ ¼ Label] active button, got %+v", photo.Buttons)
+	}
+	if _, ok := photo.findButton("Full A4"); !ok {
+		t.Fatalf("expected [Full A4] toggle button, got %+v", photo.Buttons)
+	}
+	printBtn, ok := photo.findButton("Print")
+	if !ok {
+		t.Fatalf("expected Print button, got %+v", photo.Buttons)
+	}
+	assertQuarterLabelPreview(t, photo.PhotoBytes, 90, 130)
+
+	tg.pushUpdate(map[string]any{
+		"update_id": 2,
+		"callback_query": map[string]any{
+			"id":   "cb-label-print",
+			"from": map[string]any{"id": 111},
+			"data": printBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		printer.mu.Lock()
+		defer printer.mu.Unlock()
+		return len(printer.jobs) == 1
+	}, "printed quarter label job")
+
+	printer.mu.Lock()
+	printedPDF := printer.jobs[0].Payload
+	printer.mu.Unlock()
+
+	if bytes.Equal(printedPDF, rawPDF) {
+		t.Fatal("expected printed PDF to be quarter-laid-out output, not raw input PDF")
+	}
+	printedPNG, err := render.PreviewPNG(context.Background(), printedPDF)
+	if err != nil {
+		t.Fatalf("PreviewPNG(printedPDF): %v", err)
+	}
+	assertQuarterLabelPreview(t, printedPNG, 90, 130)
+}
+
+func TestEndToEnd_ModeToggle_EditMessageMedia_MultiPage(t *testing.T) {
+	const token = "test-token-toggle"
+	const allowedGroup int64 = -100555222
+
+	// Multi-page A4 PDF defaults to Full A4.
+	multiPDF := buildFullA4TestPDF(2)
+
+	tg := newMockTelegram(token, "home_print_bot")
+	tg.files["multi-1"] = multiPDF
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{
+		formatsSupported: []string{"application/pdf"},
+	}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	cfg := writeConfigFiles(t, tgSrv.URL, ippSrv.URL+"/ipp/print", allowedGroup, token)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = app.Run(ctx, cfg, nil) }()
+
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id": 20,
+			"from":       map[string]any{"id": 111},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"caption":    "/print",
+			"document":   map[string]any{"file_id": "multi-1", "file_name": "contract.pdf", "mime_type": "application/pdf"},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.photos) == 1
+	}, "initial Full A4 preview")
+
+	tg.mu.Lock()
+	photo := tg.photos[0]
+	tg.mu.Unlock()
+
+	if !strings.Contains(photo.Caption, "Full A4") {
+		t.Fatalf("expected Full A4 caption, got %q", photo.Caption)
+	}
+	labelBtn, ok := photo.findButton("¼ Label")
+	if !ok {
+		t.Fatalf("expected ¼ Label button, got %+v", photo.Buttons)
+	}
+
+	// Toggle to ¼ Label -> triggers editMessageMedia.
+	tg.pushUpdate(map[string]any{
+		"update_id": 2,
+		"callback_query": map[string]any{
+			"id":   "cb-to-label",
+			"from": map[string]any{"id": 111},
+			"data": labelBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.edited) == 1
+	}, "editMessageMedia to ¼ Label")
+
+	tg.mu.Lock()
+	ed1 := tg.edited[0]
+	tg.mu.Unlock()
+
+	if !strings.Contains(ed1.Caption, "¼ Label") {
+		t.Fatalf("edited caption = %q, want ¼ Label", ed1.Caption)
+	}
+	if _, ok := ed1.findButton("✓ ¼ Label"); !ok {
+		t.Fatalf("expected [✓ ¼ Label] after toggle, got %+v", ed1.Buttons)
+	}
+	if bytes.Equal(ed1.PhotoBytes, photo.PhotoBytes) {
+		t.Fatal("expected preview PNG bytes to change after switching to ¼ Label")
+	}
+	a4Btn, ok := ed1.findButton("Full A4")
+	if !ok {
+		t.Fatalf("expected Full A4 button in edited markup")
+	}
+
+	// Toggle back to Full A4 -> triggers second editMessageMedia.
+	tg.pushUpdate(map[string]any{
+		"update_id": 3,
+		"callback_query": map[string]any{
+			"id":   "cb-to-a4",
+			"from": map[string]any{"id": 111},
+			"data": a4Btn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.edited) == 2
+	}, "editMessageMedia back to Full A4")
+
+	tg.mu.Lock()
+	ed2 := tg.edited[1]
+	tg.mu.Unlock()
+
+	if !strings.Contains(ed2.Caption, "Full A4") {
+		t.Fatalf("second edited caption = %q, want Full A4", ed2.Caption)
+	}
+	if _, ok := ed2.findButton("✓ Full A4"); !ok {
+		t.Fatalf("expected [✓ Full A4] after toggling back, got %+v", ed2.Buttons)
+	}
+	printBtn, ok := ed2.findButton("Print")
+	if !ok {
+		t.Fatal("expected Print button")
+	}
+
+	// Print in Full A4 mode -> must send original multiPDF.
+	tg.pushUpdate(map[string]any{
+		"update_id": 4,
+		"callback_query": map[string]any{
+			"id":   "cb-print-a4",
+			"from": map[string]any{"id": 111},
+			"data": printBtn.CallbackData,
+			"message": map[string]any{
+				"message_id": photo.MessageID,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		printer.mu.Lock()
+		defer printer.mu.Unlock()
+		return len(printer.jobs) == 1
+	}, "printed Full A4 job")
+
+	printer.mu.Lock()
+	printed := printer.jobs[0].Payload
+	printer.mu.Unlock()
+	if !bytes.Equal(printed, multiPDF) {
+		t.Fatal("expected Full A4 print after toggling back to send original multi-page PDF")
 	}
 }

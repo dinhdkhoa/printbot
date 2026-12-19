@@ -107,15 +107,48 @@ func (c *Client) DownloadFile(ctx context.Context, filePath string) ([]byte, err
 
 // SendPhoto uploads a PNG preview image with optional caption and inline keyboard.
 func (c *Client) SendPhoto(ctx context.Context, chatID int64, replyToMsgID int, pngBytes []byte, fileName, caption string, markup *InlineKeyboardMarkup) (Message, error) {
+	fields := map[string]string{
+		"chat_id": strconv.FormatInt(chatID, 10),
+	}
+	if replyToMsgID > 0 {
+		fields["reply_to_message_id"] = strconv.Itoa(replyToMsgID)
+	}
+	if caption != "" {
+		fields["caption"] = caption
+	}
+	if fileName == "" {
+		fileName = "preview.png"
+	}
+	return c.postMultipartPhoto(ctx, "sendPhoto", fields, "photo", fileName, pngBytes, markup)
+}
+
+// EditMessageMedia replaces the preview photo, caption, and inline keyboard on an existing message.
+func (c *Client) EditMessageMedia(ctx context.Context, chatID int64, messageID int, pngBytes []byte, fileName, caption string, markup *InlineKeyboardMarkup) (Message, error) {
+	if fileName == "" {
+		fileName = "preview.png"
+	}
+	mediaJSON, err := json.Marshal(InputMediaPhoto{
+		Type:    "photo",
+		Media:   "attach://media",
+		Caption: caption,
+	})
+	if err != nil {
+		return Message{}, err
+	}
+	fields := map[string]string{
+		"chat_id":    strconv.FormatInt(chatID, 10),
+		"message_id": strconv.Itoa(messageID),
+		"media":      string(mediaJSON),
+	}
+	return c.postMultipartPhoto(ctx, "editMessageMedia", fields, "media", fileName, pngBytes, markup)
+}
+
+func (c *Client) postMultipartPhoto(ctx context.Context, method string, fields map[string]string, fileField, fileName string, pngBytes []byte, markup *InlineKeyboardMarkup) (Message, error) {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 
-	_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
-	if replyToMsgID > 0 {
-		_ = mw.WriteField("reply_to_message_id", strconv.Itoa(replyToMsgID))
-	}
-	if caption != "" {
-		_ = mw.WriteField("caption", caption)
+	for k, v := range fields {
+		_ = mw.WriteField(k, v)
 	}
 	if markup != nil {
 		mb, err := json.Marshal(markup)
@@ -124,10 +157,7 @@ func (c *Client) SendPhoto(ctx context.Context, chatID int64, replyToMsgID int, 
 		}
 		_ = mw.WriteField("reply_markup", string(mb))
 	}
-	if fileName == "" {
-		fileName = "preview.png"
-	}
-	part, err := mw.CreateFormFile("photo", fileName)
+	part, err := mw.CreateFormFile(fileField, fileName)
 	if err != nil {
 		return Message{}, err
 	}
@@ -138,7 +168,7 @@ func (c *Client) SendPhoto(ctx context.Context, chatID int64, replyToMsgID int, 
 		return Message{}, err
 	}
 
-	u := fmt.Sprintf("%s/bot%s/sendPhoto", c.apiBase, c.token)
+	u := fmt.Sprintf("%s/bot%s/%s", c.apiBase, c.token, method)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, &body)
 	if err != nil {
 		return Message{}, err
