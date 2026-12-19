@@ -72,3 +72,9 @@ type InputMediaPhoto struct {
 	Media   string `json:"media"`
 	Caption string `json:"caption,omitempty"`
 }
+
+// ChatMember represents a Telegram group member's status.
+type ChatMember struct {
+	Status string `json:"status"`
+	User   User   `json:"user"`
+}

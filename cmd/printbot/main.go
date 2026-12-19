@@ -64,7 +64,7 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "run failed: %v\n", err)
 			return 1
 		}
-		if err := app.Run(ctx, cfg, nil); err != nil && !errors.Is(err, context.Canceled) {
+		if err := app.RunWithOptions(ctx, cfg, nil, app.Options{Version: version}); err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintf(stderr, "run error: %v\n", err)
 			return 1
 		}

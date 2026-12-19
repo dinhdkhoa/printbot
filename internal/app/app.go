@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"github.com/dinhdkhoa/printbot/internal/bot"
 	"github.com/dinhdkhoa/printbot/internal/config"
 	"github.com/dinhdkhoa/printbot/internal/ipp"
 	"github.com/dinhdkhoa/printbot/internal/job"
+	"github.com/dinhdkhoa/printbot/internal/update"
 )
 
 // SelftestResult summarizes Telegram and IPP connectivity checks.
@@ -20,6 +22,19 @@ type SelftestResult struct {
 	PrinterState string
 	StateReasons []string
 	Formats      []string
+}
+
+// Options configures optional runtime and updater dependencies for RunWithOptions.
+type Options struct {
+	Version        string
+	HTTPClient     *http.Client
+	BinaryPath     string
+	MarkerPath     string
+	SelftestRunner update.SelftestRunner
+	ExitFn         update.ExitFunc
+	Now            func() time.Time
+	Sleep          func(context.Context, time.Duration) error
+	Logger         *log.Logger
 }
 
 // Selftest validates configuration, Telegram getMe, and IPP Get-Printer-Attributes.
@@ -55,25 +70,23 @@ func Selftest(ctx context.Context, cfg config.Config, httpClient *http.Client) (
 	}, nil
 }
 
-// Options configures optional runtime dependencies for RunWithOptions.
-type Options struct {
-	Now    func() time.Time
-	Sleep  func(context.Context, time.Duration) error
-	Logger *log.Logger
-}
-
 // Run wires config, Telegram bot, job store, and IPP client and runs until ctx is canceled.
 func Run(ctx context.Context, cfg config.Config, httpClient *http.Client) error {
 	return RunWithOptions(ctx, cfg, httpClient, Options{})
 }
 
-// RunWithOptions wires config and dependencies with optional clock, sleep, and logger overrides.
+// RunWithOptions wires config and dependencies with optional runtime and updater overrides.
 func RunWithOptions(ctx context.Context, cfg config.Config, httpClient *http.Client, opts Options) error {
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("config validation: %w", err)
 	}
 
-	tg, err := bot.NewClient(cfg.TelegramAPIBase, cfg.BotToken, httpClient)
+	hc := opts.HTTPClient
+	if hc == nil {
+		hc = httpClient
+	}
+
+	tg, err := bot.NewClient(cfg.TelegramAPIBase, cfg.BotToken, hc)
 	if err != nil {
 		return fmt.Errorf("init telegram client: %w", err)
 	}
@@ -85,9 +98,30 @@ func RunWithOptions(ctx context.Context, cfg config.Config, httpClient *http.Cli
 	if opts.Sleep != nil {
 		ippOpts = append(ippOpts, ipp.WithSleep(opts.Sleep))
 	}
-	printer, err := ipp.NewClient(cfg.PrinterURL, httpClient, ippOpts...)
+	printer, err := ipp.NewClient(cfg.PrinterURL, hc, ippOpts...)
 	if err != nil {
 		return fmt.Errorf("init IPP client: %w", err)
+	}
+
+	markerPath := opts.MarkerPath
+	if markerPath == "" && cfg.StateDir != "" {
+		markerPath = filepath.Join(cfg.StateDir, "update-marker")
+	}
+
+	updater, err := update.New(update.Options{
+		Repo:           cfg.GitHubRepo,
+		CurrentVersion: opts.Version,
+		APIBase:        cfg.GitHubAPIBase,
+		BinaryPath:     opts.BinaryPath,
+		ConfigPath:     cfg.ConfigPath,
+		SecretsPath:    cfg.SecretsPath,
+		MarkerPath:     markerPath,
+		HTTPClient:     hc,
+		SelftestRunner: opts.SelftestRunner,
+		ExitFn:         opts.ExitFn,
+	})
+	if err != nil {
+		return fmt.Errorf("init updater: %w", err)
 	}
 
 	logger := opts.Logger
@@ -97,5 +131,6 @@ func RunWithOptions(ctx context.Context, cfg config.Config, httpClient *http.Cli
 
 	store := job.NewStore(cfg.PendingTTL, opts.Now)
 	dispatcher := bot.NewDispatcher(tg, cfg.GroupID, store, printer, logger)
+	dispatcher.SetUpdater(updater)
 	return dispatcher.Run(ctx)
 }

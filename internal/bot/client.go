@@ -58,6 +58,19 @@ func (c *Client) GetMe(ctx context.Context) (User, error) {
 	return out, nil
 }
 
+// GetChatMember returns membership information for a user in a chat.
+func (c *Client) GetChatMember(ctx context.Context, chatID, userID int64) (ChatMember, error) {
+	payload := map[string]any{
+		"chat_id": chatID,
+		"user_id": userID,
+	}
+	var out ChatMember
+	if err := c.callJSON(ctx, "getChatMember", payload, &out); err != nil {
+		return ChatMember{}, err
+	}
+	return out, nil
+}
+
 // GetUpdates long-polls Telegram for new updates starting at offset.
 func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) ([]Update, error) {
 	payload := map[string]any{

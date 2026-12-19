@@ -51,8 +51,14 @@ OTHER_VAR=ignored
 	if cfg.GitHubRepo != "dinhdkhoa/printbot" {
 		t.Errorf("GitHubRepo = %q, want dinhdkhoa/printbot", cfg.GitHubRepo)
 	}
+	if cfg.GitHubAPIBase != "https://api.github.com" {
+		t.Errorf("GitHubAPIBase = %q, want https://api.github.com", cfg.GitHubAPIBase)
+	}
 	if cfg.TelegramAPIBase != "https://api.telegram.org" {
 		t.Errorf("TelegramAPIBase = %q, want https://api.telegram.org", cfg.TelegramAPIBase)
+	}
+	if cfg.ConfigPath != cfgPath || cfg.SecretsPath != secretsPath {
+		t.Errorf("paths = (%q, %q), want (%q, %q)", cfg.ConfigPath, cfg.SecretsPath, cfgPath, secretsPath)
 	}
 	if cfg.BotToken != "123456:ABC-DEF_test" {
 		t.Errorf("BotToken = %q, want 123456:ABC-DEF_test", cfg.BotToken)
@@ -70,7 +76,9 @@ group_id = -42
 pending_ttl = "30m"
 print_retry = "45s"
 github_repo = "someone/fork"
+github_api_base = "http://127.0.0.1:9090/"
 telegram_api_base = "http://127.0.0.1:8080"
+state_dir = "/var/lib/printbot"
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -89,8 +97,14 @@ telegram_api_base = "http://127.0.0.1:8080"
 	if cfg.GitHubRepo != "someone/fork" {
 		t.Errorf("GitHubRepo = %q, want someone/fork", cfg.GitHubRepo)
 	}
+	if cfg.GitHubAPIBase != "http://127.0.0.1:9090" {
+		t.Errorf("GitHubAPIBase = %q, want http://127.0.0.1:9090", cfg.GitHubAPIBase)
+	}
 	if cfg.TelegramAPIBase != "http://127.0.0.1:8080" {
 		t.Errorf("TelegramAPIBase = %q, want http://127.0.0.1:8080", cfg.TelegramAPIBase)
+	}
+	if cfg.StateDir != "/var/lib/printbot" {
+		t.Errorf("StateDir = %q, want /var/lib/printbot", cfg.StateDir)
 	}
 	if cfg.BotToken != "env-token-999" {
 		t.Errorf("BotToken = %q, want env-token-999", cfg.BotToken)
@@ -105,8 +119,8 @@ func TestLoadValidationErrors(t *testing.T) {
 		envTok  string
 	}{
 		{
-			name: "missing printer_url",
-			toml: `group_id = -1001`,
+			name:   "missing printer_url",
+			toml:   `group_id = -1001`,
 			envTok: "tok",
 		},
 		{
@@ -118,8 +132,8 @@ group_id = -1001
 			envTok: "tok",
 		},
 		{
-			name: "missing group_id",
-			toml: `printer_url = "ipp://192.168.2.165/ipp/print"`,
+			name:   "missing group_id",
+			toml:   `printer_url = "ipp://192.168.2.165/ipp/print"`,
 			envTok: "tok",
 		},
 		{
