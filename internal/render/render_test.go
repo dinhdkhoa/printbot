@@ -101,6 +101,26 @@ func TestRasterizeMono600MultiPage(t *testing.T) {
 	}
 }
 
+func TestRenderPagePNG(t *testing.T) {
+	pdf := buildTestPDF(2)
+	pngBytes, err := render.RenderPagePNG(context.Background(), pdf, 2, 150)
+	if err != nil {
+		t.Fatalf("RenderPagePNG(page 2) error: %v", err)
+	}
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatalf("png.Decode() error: %v", err)
+	}
+	b := img.Bounds()
+	if b.Dx() < 100 || b.Dy() < 100 {
+		t.Fatalf("unexpected PNG dimensions: %dx%d", b.Dx(), b.Dy())
+	}
+
+	if _, err := render.RenderPagePNG(context.Background(), pdf, 0, 150); err == nil {
+		t.Fatal("expected error for invalid page 0")
+	}
+}
+
 func TestRenderRejectsInvalidPDF(t *testing.T) {
 	if _, err := render.PreviewPNG(context.Background(), []byte("not a pdf")); err == nil {
 		t.Fatal("expected error for invalid PDF")

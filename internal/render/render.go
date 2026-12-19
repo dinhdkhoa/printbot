@@ -30,8 +30,19 @@ type MonoPage struct {
 
 // PreviewPNG renders the first page of pdfBytes as a PNG image using pdftoppm.
 func PreviewPNG(ctx context.Context, pdfBytes []byte) ([]byte, error) {
+	return RenderPagePNG(ctx, pdfBytes, 1, previewDPI)
+}
+
+// RenderPagePNG renders a 1-based page of pdfBytes as a PNG image at the given DPI using pdftoppm.
+func RenderPagePNG(ctx context.Context, pdfBytes []byte, page int, dpi int) ([]byte, error) {
 	if len(pdfBytes) == 0 {
 		return nil, errors.New("empty PDF input")
+	}
+	if page < 1 {
+		return nil, fmt.Errorf("invalid page number %d", page)
+	}
+	if dpi <= 0 {
+		dpi = previewDPI
 	}
 
 	tmpDir, err := os.MkdirTemp("", "printbot-preview-*")
@@ -46,7 +57,8 @@ func PreviewPNG(ctx context.Context, pdfBytes []byte) ([]byte, error) {
 	}
 
 	outPrefix := filepath.Join(tmpDir, outputStem)
-	if err := runPDFToPPM(ctx, "-png", "-r", strconv.Itoa(previewDPI), "-singlefile", inPath, outPrefix); err != nil {
+	pageStr := strconv.Itoa(page)
+	if err := runPDFToPPM(ctx, "-png", "-r", strconv.Itoa(dpi), "-f", pageStr, "-l", pageStr, "-singlefile", inPath, outPrefix); err != nil {
 		return nil, err
 	}
 
