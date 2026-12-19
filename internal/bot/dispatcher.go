@@ -6,30 +6,55 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dinhdkhoa/printbot/internal/job"
 	"github.com/dinhdkhoa/printbot/internal/render"
+	"github.com/dinhdkhoa/printbot/internal/update"
 )
 
 const (
-	pollTimeoutSec   = 30
-	printCallbackPfx = "print:"
+	pollTimeoutSec    = 30
+	printCallbackPfx  = "print:"
+	updateCallbackPfx = "update:"
 )
+
+const helpGuideText = `🖨 printbot — Help
+
+How to print:
+• Single file: Send a PDF or image with /print in the caption
+• Earlier message: Reply /print to any PDF, photo, or album
+• Album: Send up to 10 files/images with /print in the caption
+
+Inline buttons:
+• ¼ Label / Full A4 — Switch layout mode (100% scale ¼-A4 label vs Full A4)
+• Copies / Double-sided — Adjust Full A4 print options
+• 🖨 Print — Send the job to the printer
+• 🔄 Retry — Retry if the printer was busy or had an error
+
+Admin commands:
+• /update — Check for a new release and update (group admins only)`
 
 // Printer submits PDF jobs to an IPP printer.
 type Printer interface {
 	PrintJob(ctx context.Context, jobName string, pdfBytes []byte) error
 }
 
-// Dispatcher handles Telegram long polling and routes allowed-group /print flows.
+// Dispatcher handles Telegram long polling and routes allowed-group commands and callbacks.
 type Dispatcher struct {
 	client      *Client
 	groupID     int64
 	botUsername string
 	jobs        *job.Store
 	printer     Printer
+	updater     *update.Updater
 	logger      *log.Logger
+
+	mu             sync.Mutex
+	inRunLoop      bool
+	pendingRestart bool
+	updating       bool
 }
 
 // NewDispatcher creates a bot dispatcher for a single allowed Telegram group.
@@ -46,13 +71,32 @@ func NewDispatcher(client *Client, groupID int64, jobs *job.Store, printer Print
 	}
 }
 
-// Run fetches bot identity and long-polls Telegram updates until ctx is canceled.
+// SetUpdater attaches a self-updater for /update and post-restart notifications.
+func (d *Dispatcher) SetUpdater(u *update.Updater) {
+	d.updater = u
+}
+
+// Run fetches bot identity, sends any pending post-update confirmation, and long-polls Telegram updates.
 func (d *Dispatcher) Run(ctx context.Context) error {
 	me, err := d.client.GetMe(ctx)
 	if err != nil {
 		return fmt.Errorf("telegram getMe: %w", err)
 	}
 	d.botUsername = me.Username
+
+	if err := d.notifyIfUpdated(ctx); err != nil {
+		d.logger.Printf("post-update notification error: %v", err)
+	}
+
+	d.mu.Lock()
+	d.inRunLoop = true
+	d.pendingRestart = false
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.inRunLoop = false
+		d.mu.Unlock()
+	}()
 
 	var offset int64
 	for {
@@ -79,11 +123,59 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 			if err := d.HandleUpdate(ctx, upd); err != nil && ctx.Err() == nil {
 				d.logger.Printf("handle update %d error: %v", upd.UpdateID, err)
 			}
+			if d.consumeRestartRequested() {
+				if offset > 0 {
+					confirmCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+					_, _ = d.client.GetUpdates(confirmCtx, offset, 0)
+					cancel()
+				}
+				d.updater.TriggerRestart()
+				return nil
+			}
 		}
 	}
 }
 
-// HandleUpdate processes a single Telegram Update, ignoring unauthorized chats and non-/print messages.
+func (d *Dispatcher) notifyIfUpdated(ctx context.Context) error {
+	if d.updater == nil {
+		return nil
+	}
+	ver, ok, err := d.updater.ReadMarker()
+	if err != nil {
+		return fmt.Errorf("read update marker: %w", err)
+	}
+	if !ok {
+		return nil
+	}
+	if _, err := d.client.SendMessage(ctx, d.groupID, 0, fmt.Sprintf("✅ Updated to %s", ver), nil); err != nil {
+		return fmt.Errorf("send post-update confirmation: %w", err)
+	}
+	return d.updater.ClearMarker()
+}
+
+func (d *Dispatcher) requestRestart() {
+	d.mu.Lock()
+	inLoop := d.inRunLoop
+	if inLoop {
+		d.pendingRestart = true
+	}
+	d.mu.Unlock()
+	if !inLoop && d.updater != nil {
+		d.updater.TriggerRestart()
+	}
+}
+
+func (d *Dispatcher) consumeRestartRequested() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.pendingRestart {
+		return false
+	}
+	d.pendingRestart = false
+	return true
+}
+
+// HandleUpdate processes a single Telegram Update, ignoring unauthorized chats and non-command messages.
 func (d *Dispatcher) HandleUpdate(ctx context.Context, upd Update) error {
 	if upd.Message != nil {
 		return d.handleMessage(ctx, upd.Message)
@@ -97,6 +189,14 @@ func (d *Dispatcher) HandleUpdate(ctx context.Context, upd Update) error {
 func (d *Dispatcher) handleMessage(ctx context.Context, msg *Message) error {
 	if msg.Chat.ID != d.groupID {
 		return nil
+	}
+
+	if isBotCommand(msg.Text, "help", d.botUsername) {
+		_, err := d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, helpGuideText, nil)
+		return err
+	}
+	if isBotCommand(msg.Text, "update", d.botUsername) {
+		return d.handleUpdateCommand(ctx, msg)
 	}
 
 	doc, ok := extractPrintPDF(msg, d.botUsername)
@@ -151,13 +251,76 @@ func (d *Dispatcher) handleMessage(ctx context.Context, msg *Message) error {
 	return nil
 }
 
+func (d *Dispatcher) handleUpdateCommand(ctx context.Context, msg *Message) error {
+	if d.updater == nil {
+		_, err := d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, "⚠️ Self-update is not configured.", nil)
+		return err
+	}
+
+	isAdmin, err := d.isGroupAdmin(ctx, msg.From)
+	if err != nil {
+		_, _ = d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, fmt.Sprintf("❌ Failed to verify permissions: %v", err), nil)
+		return err
+	}
+	if !isAdmin {
+		_, err := d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, "⛔ Only group administrators can run /update.", nil)
+		return err
+	}
+
+	check, err := d.updater.CheckLatest(ctx)
+	if err != nil {
+		_, _ = d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, fmt.Sprintf("❌ Update check failed: %v", err), nil)
+		return err
+	}
+	if !check.UpdateAvailable {
+		_, err := d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, fmt.Sprintf("✅ Up to date (%s)", check.CurrentVersion), nil)
+		return err
+	}
+
+	markup := &InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{
+			{{
+				Text:         "⬆️ Update",
+				CallbackData: updateCallbackPfx + check.LatestVersion,
+			}},
+		},
+	}
+	text := fmt.Sprintf("Current %s → latest %s", check.CurrentVersion, check.LatestVersion)
+	_, err = d.client.SendMessage(ctx, msg.Chat.ID, msg.MessageID, text, markup)
+	return err
+}
+
+func (d *Dispatcher) isGroupAdmin(ctx context.Context, user *User) (bool, error) {
+	if user == nil || user.ID == 0 {
+		return false, nil
+	}
+	member, err := d.client.GetChatMember(ctx, d.groupID, user.ID)
+	if err != nil {
+		return false, fmt.Errorf("getChatMember: %w", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(member.Status)) {
+	case "creator", "administrator":
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
 func (d *Dispatcher) handleCallback(ctx context.Context, cq *CallbackQuery) error {
 	if cq.Message == nil || cq.Message.Chat.ID != d.groupID {
 		return nil
 	}
-	if !strings.HasPrefix(cq.Data, printCallbackPfx) {
+	switch {
+	case strings.HasPrefix(cq.Data, printCallbackPfx):
+		return d.handlePrintCallback(ctx, cq)
+	case strings.HasPrefix(cq.Data, updateCallbackPfx):
+		return d.handleUpdateCallback(ctx, cq)
+	default:
 		return nil
 	}
+}
+
+func (d *Dispatcher) handlePrintCallback(ctx context.Context, cq *CallbackQuery) error {
 	jobID := strings.TrimPrefix(cq.Data, printCallbackPfx)
 
 	j, err := d.jobs.Get(jobID)
@@ -185,11 +348,57 @@ func (d *Dispatcher) handleCallback(ctx context.Context, cq *CallbackQuery) erro
 	return err
 }
 
+func (d *Dispatcher) handleUpdateCallback(ctx context.Context, cq *CallbackQuery) error {
+	if d.updater == nil {
+		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Self-update is not configured.", true)
+	}
+
+	from := cq.From
+	isAdmin, err := d.isGroupAdmin(ctx, &from)
+	if err != nil {
+		_ = d.client.AnswerCallbackQuery(ctx, cq.ID, "Failed to verify admin permissions.", true)
+		return err
+	}
+	if !isAdmin {
+		return d.client.AnswerCallbackQuery(ctx, cq.ID, "⛔ Only group administrators can run /update.", true)
+	}
+
+	d.mu.Lock()
+	if d.updating {
+		d.mu.Unlock()
+		return d.client.AnswerCallbackQuery(ctx, cq.ID, "Update already in progress.", false)
+	}
+	d.updating = true
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.updating = false
+		d.mu.Unlock()
+	}()
+
+	targetTag := strings.TrimPrefix(cq.Data, updateCallbackPfx)
+	if err := d.client.AnswerCallbackQuery(ctx, cq.ID, fmt.Sprintf("Updating to %s...", targetTag), false); err != nil {
+		d.logger.Printf("answerCallbackQuery error: %v", err)
+	}
+
+	res, err := d.updater.ApplyUpdate(ctx, targetTag)
+	if err != nil {
+		_, _ = d.client.SendMessage(ctx, cq.Message.Chat.ID, cq.Message.MessageID,
+			fmt.Sprintf("❌ Update to %s failed: %v\nRunning version (%s) left untouched.", targetTag, err, d.updater.CurrentVersion()), nil)
+		return err
+	}
+
+	_, sendErr := d.client.SendMessage(ctx, cq.Message.Chat.ID, cq.Message.MessageID,
+		fmt.Sprintf("🔄 Updated to %s, restarting...", res.NewVersion), nil)
+	d.requestRestart()
+	return sendErr
+}
+
 func extractPrintPDF(msg *Message, botUsername string) (*Document, bool) {
-	if msg.Document != nil && isPDF(msg.Document) && isPrintCommand(msg.Caption, botUsername) {
+	if msg.Document != nil && isPDF(msg.Document) && isBotCommand(msg.Caption, "print", botUsername) {
 		return msg.Document, true
 	}
-	if msg.ReplyToMessage != nil && msg.ReplyToMessage.Document != nil && isPDF(msg.ReplyToMessage.Document) && isPrintCommand(msg.Text, botUsername) {
+	if msg.ReplyToMessage != nil && msg.ReplyToMessage.Document != nil && isPDF(msg.ReplyToMessage.Document) && isBotCommand(msg.Text, "print", botUsername) {
 		return msg.ReplyToMessage.Document, true
 	}
 	return nil, false
@@ -205,15 +414,16 @@ func isPDF(doc *Document) bool {
 	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(doc.FileName)), ".pdf")
 }
 
-func isPrintCommand(raw, botUsername string) bool {
+func isBotCommand(raw, cmd, botUsername string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
 		return false
 	}
-	if strings.EqualFold(trimmed, "/print") {
+	slashCmd := "/" + cmd
+	if strings.EqualFold(trimmed, slashCmd) {
 		return true
 	}
-	if botUsername != "" && strings.EqualFold(trimmed, "/print@"+botUsername) {
+	if botUsername != "" && strings.EqualFold(trimmed, slashCmd+"@"+botUsername) {
 		return true
 	}
 	return false

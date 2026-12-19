@@ -65,3 +65,9 @@ type InlineKeyboardButton struct {
 	Text         string `json:"text"`
 	CallbackData string `json:"callback_data,omitempty"`
 }
+
+// ChatMember represents a Telegram group member's status.
+type ChatMember struct {
+	Status string `json:"status"`
+	User   User   `json:"user"`
+}

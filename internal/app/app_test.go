@@ -3,8 +3,11 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"io"
@@ -12,7 +15,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,6 +60,12 @@ type sentMessage struct {
 	ChatID       int64  `json:"chat_id"`
 	ReplyToMsgID int    `json:"reply_to_message_id"`
 	Text         string `json:"text"`
+	ReplyMarkup  *struct {
+		InlineKeyboard [][]struct {
+			Text         string `json:"text"`
+			CallbackData string `json:"callback_data"`
+		} `json:"inline_keyboard"`
+	} `json:"reply_markup"`
 }
 
 type answeredCB struct {
@@ -67,6 +79,7 @@ type mockTelegram struct {
 	token        string
 	botUsername  string
 	files        map[string][]byte
+	chatMembers  map[int64]string
 	updates      []json.RawMessage
 	getFileCalls int
 	downloads    int
@@ -82,6 +95,7 @@ func newMockTelegram(token, username string) *mockTelegram {
 		token:       token,
 		botUsername: username,
 		files:       make(map[string][]byte),
+		chatMembers: make(map[int64]string),
 		nextMsgID:   100,
 	}
 }
@@ -129,6 +143,20 @@ func (m *mockTelegram) handler() http.Handler {
 				return
 			}
 			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"id":99999,"is_bot":true,"first_name":"PrintBot","username":%q}}`, m.botUsername)
+
+		case "getChatMember":
+			var req struct {
+				ChatID int64 `json:"chat_id"`
+				UserID int64 `json:"user_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			m.mu.Lock()
+			status := m.chatMembers[req.UserID]
+			m.mu.Unlock()
+			if status == "" {
+				status = "member"
+			}
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"status":%q,"user":{"id":%d}}}`, status, req.UserID)
 
 		case "getUpdates":
 			m.mu.Lock()
@@ -366,6 +394,10 @@ func waitUntil(t *testing.T, cond func() bool, desc string) {
 }
 
 func writeConfigFiles(t *testing.T, tgURL, ippURL string, groupID int64, token string) config.Config {
+	return writeConfigFilesWithUpdate(t, tgURL, ippURL, "", "", groupID, token)
+}
+
+func writeConfigFilesWithUpdate(t *testing.T, tgURL, ippURL, ghURL, stateDir string, groupID int64, token string) config.Config {
 	t.Helper()
 	t.Setenv("TELEGRAM_BOT_TOKEN", "")
 	dir := t.TempDir()
@@ -375,7 +407,9 @@ func writeConfigFiles(t *testing.T, tgURL, ippURL string, groupID int64, token s
 printer_url = %q
 group_id = %d
 telegram_api_base = %q
-`, ippURL, groupID, tgURL)), 0o644); err != nil {
+github_api_base = %q
+state_dir = %q
+`, ippURL, groupID, tgURL, ghURL, stateDir)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(secPath, []byte(fmt.Sprintf("TELEGRAM_BOT_TOKEN=%q\n", token)), 0o600); err != nil {
@@ -663,5 +697,540 @@ func TestSelftest_SuccessAndFailures(t *testing.T) {
 	printer.mu.Unlock()
 	if _, err := app.Selftest(context.Background(), cfg, nil); err == nil {
 		t.Fatal("expected Selftest error when IPP Get-Printer-Attributes fails")
+	}
+}
+
+type mockGitHubReleases struct {
+	mu       sync.Mutex
+	tagName  string
+	assets   map[string][]byte
+	requests []string
+	baseURL  string
+}
+
+func (g *mockGitHubReleases) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		g.requests = append(g.requests, r.URL.Path)
+		tag := g.tagName
+		base := g.baseURL
+		assets := g.assets
+		g.mu.Unlock()
+
+		if r.URL.Path == "/repos/dinhdkhoa/printbot/releases/latest" {
+			type asset struct {
+				Name               string `json:"name"`
+				BrowserDownloadURL string `json:"browser_download_url"`
+			}
+			var list []asset
+			for name := range assets {
+				list = append(list, asset{
+					Name:               name,
+					BrowserDownloadURL: base + "/download/" + name,
+				})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": tag,
+				"assets":   list,
+			})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/download/") {
+			name := strings.TrimPrefix(r.URL.Path, "/download/")
+			data, ok := assets[name]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(data)
+			return
+		}
+		http.NotFound(w, r)
+	})
+}
+
+func sha256HexString(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestEndToEnd_HelpCommand(t *testing.T) {
+	const token = "help-token"
+	const allowedGroup int64 = -100111222
+
+	tg := newMockTelegram(token, "home_print_bot")
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	cfg := writeConfigFiles(t, tgSrv.URL, ippSrv.URL+"/ipp/print", allowedGroup, token)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = app.Run(ctx, cfg, nil) }()
+
+	// DM /help must be ignored
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id": 1,
+			"from":       map[string]any{"id": 10},
+			"chat":       map[string]any{"id": 10, "type": "private"},
+			"text":       "/help",
+		},
+	})
+	// Allowed group /help and /help@home_print_bot
+	tg.pushUpdate(map[string]any{
+		"update_id": 2,
+		"message": map[string]any{
+			"message_id": 2,
+			"from":       map[string]any{"id": 10},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"text":       "/help",
+		},
+	})
+	tg.pushUpdate(map[string]any{
+		"update_id": 3,
+		"message": map[string]any{
+			"message_id": 3,
+			"from":       map[string]any{"id": 10},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"text":       "/help@home_print_bot",
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.messages) == 2
+	}, "two /help responses")
+
+	tg.mu.Lock()
+	defer tg.mu.Unlock()
+	for i, m := range tg.messages {
+		if m.ChatID != allowedGroup {
+			t.Errorf("msg[%d].ChatID = %d, want %d", i, m.ChatID, allowedGroup)
+		}
+		for _, want := range []string{"/print", "Single file", "Reply", "Album", "Print", "/update"} {
+			if !strings.Contains(m.Text, want) {
+				t.Errorf("help text missing %q: %s", want, m.Text)
+			}
+		}
+	}
+}
+
+func TestEndToEnd_Update_Auth_UpToDate_And_NoUnsolicitedPoll(t *testing.T) {
+	const token = "upd-auth-token"
+	const allowedGroup int64 = -100333444
+	const adminID int64 = 1001
+	const memberID int64 = 1002
+
+	tg := newMockTelegram(token, "home_print_bot")
+	tg.chatMembers[adminID] = "administrator"
+	tg.chatMembers[memberID] = "member"
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	gh := &mockGitHubReleases{tagName: "v1.2.0", assets: map[string][]byte{}}
+	ghSrv := httptest.NewServer(gh.handler())
+	defer ghSrv.Close()
+	gh.baseURL = ghSrv.URL
+
+	stateDir := t.TempDir()
+	cfg := writeConfigFilesWithUpdate(t, tgSrv.URL, ippSrv.URL+"/ipp/print", ghSrv.URL, stateDir, allowedGroup, token)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = app.RunWithOptions(ctx, cfg, app.Options{
+			Version:    "v1.2.0",
+			BinaryPath: filepath.Join(t.TempDir(), "printbot"),
+		})
+	}()
+
+	// Wait briefly to confirm bot never polls GitHub or posts unsolicited release messages.
+	time.Sleep(80 * time.Millisecond)
+	gh.mu.Lock()
+	if len(gh.requests) != 0 {
+		t.Fatalf("expected zero unsolicited GitHub requests, got %v", gh.requests)
+	}
+	gh.mu.Unlock()
+	tg.mu.Lock()
+	if len(tg.messages) != 0 {
+		t.Fatalf("expected zero unsolicited Telegram messages, got %v", tg.messages)
+	}
+	tg.mu.Unlock()
+
+	// Non-admin /update must be rejected politely without hitting GitHub.
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id": 10,
+			"from":       map[string]any{"id": memberID},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"text":       "/update",
+		},
+	})
+	// Non-admin callback tap must also be rejected without hitting GitHub.
+	tg.pushUpdate(map[string]any{
+		"update_id": 2,
+		"callback_query": map[string]any{
+			"id":   "cb-nonadmin",
+			"from": map[string]any{"id": memberID},
+			"data": "update:v1.2.0",
+			"message": map[string]any{
+				"message_id": 11,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.messages) == 1 && len(tg.callbacks) == 1
+	}, "non-admin rejections")
+
+	tg.mu.Lock()
+	if !strings.Contains(tg.messages[0].Text, "administrator") {
+		t.Errorf("unexpected non-admin rejection text: %q", tg.messages[0].Text)
+	}
+	if !tg.callbacks[0].ShowAlert {
+		t.Errorf("expected show_alert=true for non-admin callback rejection")
+	}
+	tg.mu.Unlock()
+
+	gh.mu.Lock()
+	if len(gh.requests) != 0 {
+		t.Fatalf("non-admin /update must not contact GitHub, got %v", gh.requests)
+	}
+	gh.mu.Unlock()
+
+	// Admin /update when already up to date (v1.2.0)
+	tg.pushUpdate(map[string]any{
+		"update_id": 3,
+		"message": map[string]any{
+			"message_id": 12,
+			"from":       map[string]any{"id": adminID},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"text":       "/update",
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.messages) == 2
+	}, "up-to-date message")
+
+	tg.mu.Lock()
+	msg := tg.messages[1]
+	tg.mu.Unlock()
+	if !strings.Contains(msg.Text, "Up to date (v1.2.0)") {
+		t.Errorf("expected 'Up to date (v1.2.0)', got %q", msg.Text)
+	}
+	if msg.ReplyMarkup != nil {
+		t.Errorf("expected no Update button when already up to date")
+	}
+}
+
+func TestEndToEnd_Update_FullFlow_And_PostRestartNotification(t *testing.T) {
+	const token = "upd-full-token"
+	const allowedGroup int64 = -100555666
+	const creatorID int64 = 2001
+
+	assetName := fmt.Sprintf("printbot-%s-%s", runtime.GOOS, runtime.GOARCH)
+	oldBinary := []byte("printbot-v1.0.0-binary")
+	newBinary := []byte("printbot-v1.2.0-binary")
+	sums := fmt.Sprintf("%s  %s\n", sha256HexString(newBinary), assetName)
+
+	tg := newMockTelegram(token, "home_print_bot")
+	tg.chatMembers[creatorID] = "creator"
+	tgSrv := httptest.NewServer(tg.handler())
+	defer tgSrv.Close()
+
+	printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+	ippSrv := httptest.NewServer(printer.handler())
+	defer ippSrv.Close()
+
+	gh := &mockGitHubReleases{
+		tagName: "v1.2.0",
+		assets: map[string][]byte{
+			assetName:    newBinary,
+			"SHA256SUMS": []byte(sums),
+		},
+	}
+	ghSrv := httptest.NewServer(gh.handler())
+	defer ghSrv.Close()
+	gh.baseURL = ghSrv.URL
+
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "printbot")
+	if err := os.WriteFile(binPath, oldBinary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	cfg := writeConfigFilesWithUpdate(t, tgSrv.URL, ippSrv.URL+"/ipp/print", ghSrv.URL, stateDir, allowedGroup, token)
+
+	var exitMu sync.Mutex
+	exited := false
+	exitCode := -1
+	var selftestCfg, selftestSec string
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- app.RunWithOptions(ctx1, cfg, app.Options{
+			Version:    "v1.0.0",
+			BinaryPath: binPath,
+			SelftestRunner: func(ctx context.Context, cand, cfgPath, secPath string) error {
+				selftestCfg = cfgPath
+				selftestSec = secPath
+				return nil
+			},
+			ExitFn: func(code int) {
+				exitMu.Lock()
+				exited = true
+				exitCode = code
+				exitMu.Unlock()
+			},
+		})
+	}()
+
+	// 1. Admin runs /update@home_print_bot
+	tg.pushUpdate(map[string]any{
+		"update_id": 1,
+		"message": map[string]any{
+			"message_id": 20,
+			"from":       map[string]any{"id": creatorID},
+			"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			"text":       "/update@home_print_bot",
+		},
+	})
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.messages) == 1
+	}, "update prompt message")
+
+	tg.mu.Lock()
+	prompt := tg.messages[0]
+	tg.mu.Unlock()
+	if !strings.Contains(prompt.Text, "Current v1.0.0 → latest v1.2.0") {
+		t.Fatalf("unexpected update prompt text: %q", prompt.Text)
+	}
+	if prompt.ReplyMarkup == nil || len(prompt.ReplyMarkup.InlineKeyboard) == 0 {
+		t.Fatalf("expected Update inline button")
+	}
+	cbData := prompt.ReplyMarkup.InlineKeyboard[0][0].CallbackData
+	if cbData != "update:v1.2.0" {
+		t.Fatalf("callback_data = %q, want update:v1.2.0", cbData)
+	}
+
+	// 2. Admin taps [⬆️ Update]
+	tg.pushUpdate(map[string]any{
+		"update_id": 2,
+		"callback_query": map[string]any{
+			"id":   "cb-upd-1",
+			"from": map[string]any{"id": creatorID},
+			"data": cbData,
+			"message": map[string]any{
+				"message_id": 101,
+				"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+			},
+		},
+	})
+
+	if err := <-done1; err != nil {
+		t.Fatalf("first RunWithOptions exited with error: %v", err)
+	}
+
+	exitMu.Lock()
+	if !exited || exitCode != 0 {
+		t.Fatalf("expected exitFn(0), got exited=%v code=%d", exited, exitCode)
+	}
+	exitMu.Unlock()
+
+	if selftestCfg != cfg.ConfigPath || selftestSec != cfg.SecretsPath {
+		t.Errorf("selftest paths = (%q, %q), want (%q, %q)", selftestCfg, selftestSec, cfg.ConfigPath, cfg.SecretsPath)
+	}
+
+	gotBin, _ := os.ReadFile(binPath)
+	if string(gotBin) != string(newBinary) {
+		t.Fatalf("active binary not swapped to new version")
+	}
+	gotOld, err := os.ReadFile(binPath + ".old")
+	if err != nil || string(gotOld) != string(oldBinary) {
+		t.Fatalf("expected .old backup with old binary, got err=%v", err)
+	}
+
+	// 3. Simulate systemd restart into the new v1.2.0 binary
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- app.RunWithOptions(ctx2, cfg, app.Options{
+			Version:    "v1.2.0",
+			BinaryPath: binPath,
+		})
+	}()
+
+	waitUntil(t, func() bool {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		return len(tg.messages) >= 3
+	}, "post-restart confirmation message")
+
+	tg.mu.Lock()
+	postRestartMsg := tg.messages[2]
+	msgCountAfterRestart := len(tg.messages)
+	tg.mu.Unlock()
+	if postRestartMsg.Text != "✅ Updated to v1.2.0" {
+		t.Fatalf("post-restart message = %q, want '✅ Updated to v1.2.0'", postRestartMsg.Text)
+	}
+	cancel2()
+	<-done2
+
+	// 4. Simulate another restart to confirm marker was cleared and not re-sent
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	go func() {
+		_ = app.RunWithOptions(ctx3, cfg, app.Options{
+			Version:    "v1.2.0",
+			BinaryPath: binPath,
+		})
+	}()
+	time.Sleep(60 * time.Millisecond)
+	cancel3()
+
+	tg.mu.Lock()
+	if len(tg.messages) != msgCountAfterRestart {
+		t.Fatalf("expected no duplicate post-update message on subsequent restart, got %d messages", len(tg.messages))
+	}
+	tg.mu.Unlock()
+}
+
+func TestEndToEnd_Update_FailureAbortsSafely(t *testing.T) {
+	assetName := fmt.Sprintf("printbot-%s-%s", runtime.GOOS, runtime.GOARCH)
+	oldBinary := []byte("stable-v1.0.0")
+	candidate := []byte("candidate-v1.2.0")
+
+	cases := []struct {
+		name           string
+		sumsContent    string
+		selftestErr    error
+		wantErrSnippet string
+	}{
+		{
+			name:           "checksum mismatch",
+			sumsContent:    fmt.Sprintf("%s  %s\n", sha256HexString([]byte("different-bytes")), assetName),
+			wantErrSnippet: "checksum mismatch",
+		},
+		{
+			name:           "selftest failure",
+			sumsContent:    fmt.Sprintf("%s  %s\n", sha256HexString(candidate), assetName),
+			selftestErr:    errors.New("printer offline during selftest"),
+			wantErrSnippet: "selftest",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const token = "upd-fail-token"
+			const allowedGroup int64 = -100777999
+			const adminID int64 = 3001
+
+			tg := newMockTelegram(token, "home_print_bot")
+			tg.chatMembers[adminID] = "administrator"
+			tgSrv := httptest.NewServer(tg.handler())
+			defer tgSrv.Close()
+
+			printer := &mockIPPPrinter{formatsSupported: []string{"application/pdf"}}
+			ippSrv := httptest.NewServer(printer.handler())
+			defer ippSrv.Close()
+
+			gh := &mockGitHubReleases{
+				tagName: "v1.2.0",
+				assets: map[string][]byte{
+					assetName:    candidate,
+					"SHA256SUMS": []byte(tc.sumsContent),
+				},
+			}
+			ghSrv := httptest.NewServer(gh.handler())
+			defer ghSrv.Close()
+			gh.baseURL = ghSrv.URL
+
+			binDir := t.TempDir()
+			binPath := filepath.Join(binDir, "printbot")
+			if err := os.WriteFile(binPath, oldBinary, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stateDir := t.TempDir()
+			cfg := writeConfigFilesWithUpdate(t, tgSrv.URL, ippSrv.URL+"/ipp/print", ghSrv.URL, stateDir, allowedGroup, token)
+
+			var exited atomic.Bool
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				_ = app.RunWithOptions(ctx, cfg, app.Options{
+					Version:    "v1.0.0",
+					BinaryPath: binPath,
+					SelftestRunner: func(context.Context, string, string, string) error {
+						return tc.selftestErr
+					},
+					ExitFn: func(int) {
+						exited.Store(true)
+					},
+				})
+			}()
+
+			tg.pushUpdate(map[string]any{
+				"update_id": 1,
+				"callback_query": map[string]any{
+					"id":   "cb-fail",
+					"from": map[string]any{"id": adminID},
+					"data": "update:v1.2.0",
+					"message": map[string]any{
+						"message_id": 50,
+						"chat":       map[string]any{"id": allowedGroup, "type": "supergroup"},
+					},
+				},
+			})
+
+			waitUntil(t, func() bool {
+				tg.mu.Lock()
+				defer tg.mu.Unlock()
+				return len(tg.messages) == 1
+			}, "failure report message")
+
+			tg.mu.Lock()
+			errMsg := tg.messages[0].Text
+			tg.mu.Unlock()
+			if !strings.Contains(errMsg, tc.wantErrSnippet) || !strings.Contains(errMsg, "untouched") {
+				t.Fatalf("unexpected failure message: %q", errMsg)
+			}
+			if exited.Load() {
+				t.Fatalf("exitFn must not be called on failed update")
+			}
+
+			gotBin, _ := os.ReadFile(binPath)
+			if string(gotBin) != string(oldBinary) {
+				t.Fatalf("active binary modified on failed update")
+			}
+			if _, err := os.Stat(binPath + ".old"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected no .old backup on failed update")
+			}
+			if _, err := os.Stat(filepath.Join(stateDir, "update-marker")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected no restart marker on failed update")
+			}
+		})
 	}
 }

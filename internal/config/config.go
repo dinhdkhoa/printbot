@@ -16,6 +16,7 @@ const (
 	DefaultPendingTTL      = time.Hour
 	DefaultPrintRetry      = 2 * time.Minute
 	DefaultGitHubRepo      = "dinhdkhoa/printbot"
+	DefaultGitHubAPIBase   = "https://api.github.com"
 	DefaultTelegramAPIBase = "https://api.telegram.org"
 )
 
@@ -26,8 +27,12 @@ type Config struct {
 	PendingTTL      time.Duration
 	PrintRetry      time.Duration
 	GitHubRepo      string
+	GitHubAPIBase   string
 	TelegramAPIBase string
+	StateDir        string
 	BotToken        string
+	ConfigPath      string
+	SecretsPath     string
 }
 
 type rawConfig struct {
@@ -36,7 +41,9 @@ type rawConfig struct {
 	PendingTTL      *string `toml:"pending_ttl"`
 	PrintRetry      *string `toml:"print_retry"`
 	GitHubRepo      string  `toml:"github_repo"`
+	GitHubAPIBase   string  `toml:"github_api_base"`
 	TelegramAPIBase string  `toml:"telegram_api_base"`
+	StateDir        string  `toml:"state_dir"`
 }
 
 // Load reads TOML configuration from configPath and TELEGRAM_BOT_TOKEN from
@@ -57,11 +64,20 @@ func Load(configPath, secretsPath string) (Config, error) {
 		PendingTTL:      DefaultPendingTTL,
 		PrintRetry:      DefaultPrintRetry,
 		GitHubRepo:      strings.TrimSpace(raw.GitHubRepo),
+		GitHubAPIBase:   strings.TrimSpace(raw.GitHubAPIBase),
 		TelegramAPIBase: strings.TrimSpace(raw.TelegramAPIBase),
+		StateDir:        strings.TrimSpace(raw.StateDir),
+		ConfigPath:      configPath,
+		SecretsPath:     secretsPath,
 	}
 
 	if cfg.GitHubRepo == "" {
 		cfg.GitHubRepo = DefaultGitHubRepo
+	}
+	if cfg.GitHubAPIBase == "" {
+		cfg.GitHubAPIBase = DefaultGitHubAPIBase
+	} else {
+		cfg.GitHubAPIBase = strings.TrimRight(cfg.GitHubAPIBase, "/")
 	}
 	if cfg.TelegramAPIBase == "" {
 		cfg.TelegramAPIBase = DefaultTelegramAPIBase
