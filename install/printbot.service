@@ -1,0 +1,22 @@
+[Unit]
+Description=printbot Telegram-to-IPP print service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=printbot
+Group=printbot
+EnvironmentFile=/etc/printbot/secrets.env
+ExecStart=/opt/printbot/printbot run --config /etc/printbot/config.toml --secrets /etc/printbot/secrets.env
+Restart=always
+RestartSec=3
+StateDirectory=printbot
+ReadWritePaths=/opt/printbot /var/lib/printbot
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
